@@ -39,7 +39,7 @@
 			<CMT_Sharing_Mode>SHARED</CMT_Sharing_Mode>
 			<Plane_Allocation_Scheme>CWDP</Plane_Allocation_Scheme>
 			<Transaction_Scheduling_Policy>PRIORITY_OUT_OF_ORDER</Transaction_Scheduling_Policy>
-			<Overprovisioning_Ratio>0.0682</Overprovisioning_Ratio>
+			<Overprovisioning_Ratio>0.1106</Overprovisioning_Ratio>
 			<GC_Exec_Threshold>0.05000</GC_Exec_Threshold>
 			<GC_Block_Selection_Policy>RGA</GC_Block_Selection_Policy>
 			<Use_Copyback_for_GC>false</Use_Copyback_for_GC>
@@ -59,7 +59,7 @@
 			<Enable_Deferred_TRIM>{{ENABLE_DEFERRED_TRIM}}</Enable_Deferred_TRIM>
 			<Enable_Proactive_ZeroCopy_Erase>{{ENABLE_PROACTIVE_ZEROCOPY_ERASE}}</Enable_Proactive_ZeroCopy_Erase>
 			<Enable_Batch_Straggler_TSU>{{ENABLE_BATCH_STRAGGLER_TSU}}</Enable_Batch_Straggler_TSU>
-			<Enable_Lazy_FDP_Write_Frontiers>false</Enable_Lazy_FDP_Write_Frontiers>
+			<Enable_Lazy_FDP_Write_Frontiers>true</Enable_Lazy_FDP_Write_Frontiers>
 			<Straggler_Completion_Ratio>0.85</Straggler_Completion_Ratio>
 			<Straggler_Remaining_Pages>2</Straggler_Remaining_Pages>
 			<Straggler_Max_Suspend_Count>2</Straggler_Max_Suspend_Count>
@@ -72,7 +72,7 @@
 			<Flash_Comm_Protocol>NVDDR2</Flash_Comm_Protocol>
 			<Flash_Parameter_Set>
 				<Flash_Technology>QLC</Flash_Technology>
-				<CMD_Suspension_Support>ERASE</CMD_Suspension_Support>
+				<CMD_Suspension_Support>PROGRAM_ERASE</CMD_Suspension_Support>
 				<Page_Read_Latency_LSB>63000</Page_Read_Latency_LSB>
 				<Page_Read_Latency_CSB1>78000</Page_Read_Latency_CSB1>
 				<Page_Read_Latency_CSB2>78000</Page_Read_Latency_CSB2>
@@ -81,7 +81,7 @@
 				<Page_Program_Latency_CSB1>1215000</Page_Program_Latency_CSB1>
 				<Page_Program_Latency_CSB2>1215000</Page_Program_Latency_CSB2>
 				<Page_Program_Latency_MSB>1215000</Page_Program_Latency_MSB>
-				<One_Shot_Programming_Enabled>true</One_Shot_Programming_Enabled>
+				<One_Shot_Programming_Enabled>false</One_Shot_Programming_Enabled>
 				<One_Shot_Program_Latency>1215000</One_Shot_Program_Latency>
 				<Block_Erase_Latency>10000000</Block_Erase_Latency>
 				<Block_PE_Cycles_Limit>10000</Block_PE_Cycles_Limit>
@@ -89,8 +89,8 @@
 				<Suspend_Program_Time>100000</Suspend_Program_Time>
 				<Die_No_Per_Chip>2</Die_No_Per_Chip>
 				<Plane_No_Per_Die>4</Plane_No_Per_Die>
-				<Block_No_Per_Plane>512</Block_No_Per_Plane>
-				<Page_No_Per_Block>64</Page_No_Per_Block>
+				<Block_No_Per_Plane>44</Block_No_Per_Plane>
+				<Page_No_Per_Block>32</Page_No_Per_Block>
 				<Page_Capacity>16384</Page_Capacity>
 				<Page_Metadat_Capacity>448</Page_Metadat_Capacity>
 			</Flash_Parameter_Set>

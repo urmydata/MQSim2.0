@@ -3594,6 +3594,21 @@ namespace SSD_Components
 			} else if (transaction->kvPagesTotal > 0) {
 				place.pagesTotal = transaction->kvPagesTotal;
 			}
+			auto assignDie = [&](unsigned int k) {
+				const unsigned int chIndex = k % channels;
+				const unsigned int chipIndex = (k / channels) % chips;
+				const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
+				const SwaDieReservationKey candidate{
+					domain->Channel_ids[chIndex],
+					domain->Chip_ids[chipIndex],
+					domain->Die_ids[dieIndex]};
+				place.ChannelID = candidate.ChannelID;
+				place.ChipID = candidate.ChipID;
+				place.DieID = candidate.DieID;
+				place.dieKey = candidate;
+				swa_die_reserved_[candidate] = reqId;
+				place.dieReserved = true;
+			};
 			for (unsigned int attempt = 0; attempt < (totalDies > 0 ? totalDies : 1u); attempt++) {
 				const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
 				const unsigned int chIndex = k % channels;
@@ -3607,13 +3622,28 @@ namespace SSD_Components
 				if (owner != swa_die_reserved_.end() && owner->second != reqId) {
 					continue;
 				}
-				place.ChannelID = candidate.ChannelID;
-				place.ChipID = candidate.ChipID;
-				place.DieID = candidate.DieID;
-				place.dieKey = candidate;
-				swa_die_reserved_[candidate] = reqId;
-				place.dieReserved = true;
+				assignDie(k);
 				break;
+			}
+			if (!place.dieReserved && totalDies > 0) {
+				unsigned int bestK = 0;
+				unsigned int bestLoad = std::numeric_limits<unsigned int>::max();
+				for (unsigned int k = 0; k < totalDies; k++) {
+					const unsigned int chIndex = k % channels;
+					const unsigned int chipIndex = (k / channels) % chips;
+					const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
+					const SwaDieReservationKey candidate{
+						domain->Channel_ids[chIndex],
+						domain->Chip_ids[chipIndex],
+						domain->Die_ids[dieIndex]};
+					const unsigned int load = static_cast<unsigned int>(
+						swa_die_reserved_.count(candidate) > 0 ? 1u : 0u);
+					if (load < bestLoad) {
+						bestLoad = load;
+						bestK = k;
+					}
+				}
+				assignDie(bestK);
 			}
 		}
 		const unsigned int pageIdx = place.pagesPlaced;

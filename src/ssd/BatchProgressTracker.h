@@ -16,6 +16,7 @@ namespace SSD_Components
 		unsigned int completedReadPages = 0;
 		unsigned int openRequests = 0;
 		sim_time_type firstArrival = 0;
+		sim_time_type lastClosedAt = 0;
 	};
 
 	class BatchRegistry
@@ -27,10 +28,12 @@ namespace SSD_Components
 		const BatchProgressTracker* Find(uint64_t batchId) const;
 		void OnRequestArrived(UserRequest* r);
 		void OnReadPageCompleted(UserRequest* r);
+		void OnReadPageCompletedByBatchId(uint64_t batchId);
 		void OnRequestCompleted(UserRequest* r);
 		void ReleaseIfDone(uint64_t batchId);
 
 	private:
+		void PruneCompletedBatches();
 		std::unordered_map<uint64_t, BatchProgressTracker*> batches_;
 	};
 }

@@ -3,6 +3,7 @@
 
 #include <deque>
 #include <list>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include "../sim/Sim_Defs.h"
@@ -283,7 +284,7 @@ protected:
 	void PromoteStragglerPages(const ChipDieKey& chipDie,
 		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,
 		const std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>, ChipDieKeyHash>& dieToPageToTr);
-	void PromoteStragglerPagesAcrossChip(
+	std::optional<flash_die_ID_type> PromoteStragglerPagesAcrossChip(
 		flash_channel_ID_type targetChannel,
 		flash_chip_ID_type targetChipID,
 		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,

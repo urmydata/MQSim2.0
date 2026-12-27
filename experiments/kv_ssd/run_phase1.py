@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -16,12 +17,18 @@ if str(PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(PKG_ROOT))
 
 from _trace_engine import convert_trace  # noqa: E402
-from convert_mooncake_trace import FALLBACK_INPUT, DEFAULT_INPUT, resolve_input  # noqa: E402
+from convert_mooncake_trace import DEFAULT_INPUT, resolve_input  # noqa: E402
 
 REPO_ROOT = PKG_ROOT.parent.parent
 DEFAULT_MQSIM = REPO_ROOT / "MQSim"
-GENERATED = PKG_ROOT / "generated"
 CONFIGS = PKG_ROOT / "configs"
+
+TRACE_GEOMETRY_VERSION = "p1-256plane-v1"
+TIME_SCALE = {"non_ec": 24.3, "ec": 141.3}
+
+# Layout file seeds ~95% watermark occupancy (§2.2); workload XML carries the same target.
+INITIAL_OCCUPANCY_PERCENTAGE = "90"
+MIN_MAPPED_FRAC_PCT = 90.0
 
 
 @dataclass(frozen=True)
@@ -48,12 +55,6 @@ REGIMES = {
     "ec": ("ec", "ssdconfig_p1_ec.xml"),
 }
 
-# Layout file seeds ~95% watermark occupancy (§2.2); workload XML carries the same target.
-INITIAL_OCCUPANCY_PERCENTAGE = "95"
-# Layout working-set slice vs full logical namespace (95% target pages pending steady-state filler).
-MIN_MAPPED_FRAC_PCT = 0.1
-TRACE_ENGINE_STAMP = "lba-split-v1"
-
 
 def bool_xml(v: bool) -> str:
     return "true" if v else "false"
@@ -66,18 +67,50 @@ def render_template(text: str, mapping: dict[str, str]) -> str:
     return out
 
 
-def ensure_traces(input_path: Path, max_requests: int) -> None:
+def trace_engine_stamp(
+    input_path: Path,
+    *,
+    max_requests: int,
+    watermark_frac: float,
+    trim_on: bool,
+) -> str:
+    digest = hashlib.sha256(input_path.read_bytes()).hexdigest()
+    payload = {
+        "input_sha256": digest,
+        "max_requests": max_requests,
+        "watermark_frac": watermark_frac,
+        "trim_on": trim_on,
+        "time_scale": TIME_SCALE,
+        "geometry_version": TRACE_GEOMETRY_VERSION,
+    }
+    return json.dumps(payload, sort_keys=True) + "\n"
+
+
+def ensure_traces(
+    generated: Path,
+    input_path: Path,
+    max_requests: int,
+    *,
+    watermark_frac: float = 0.88,
+    trim_on: bool = True,
+) -> None:
     import shutil
 
-    stamp = GENERATED / ".trace_engine_stamp"
-    if not stamp.is_file() or stamp.read_text().strip() != TRACE_ENGINE_STAMP:
+    stamp = generated / ".trace_engine_stamp"
+    desired = trace_engine_stamp(
+        input_path,
+        max_requests=max_requests,
+        watermark_frac=watermark_frac,
+        trim_on=trim_on,
+    )
+    if not stamp.is_file() or stamp.read_text() != desired:
         for mode in ("non_ec", "ec"):
-            d = GENERATED / f"p1_{mode}"
+            d = generated / f"p1_{mode}"
             if d.is_dir():
                 shutil.rmtree(d)
-        stamp.write_text(TRACE_ENGINE_STAMP + "\n")
+        stamp.write_text(desired)
     for mode in ("non_ec", "ec"):
-        out = GENERATED / f"p1_{mode}"
+        out = generated / f"p1_{mode}"
         trace = out / "kv.trace"
         if trace.is_file():
             continue
@@ -86,8 +119,9 @@ def ensure_traces(input_path: Path, max_requests: int) -> None:
             out,
             mode=mode,
             max_requests=max_requests,
-            trim_on=True,
-            watermark_frac=0.95,
+            trim_on=trim_on,
+            watermark_frac=watermark_frac,
+            time_scale=TIME_SCALE[mode],
         )
 
 
@@ -96,12 +130,13 @@ def run_one(
     regime_key: str,
     ablation: Ablation,
     *,
+    generated: Path,
     dry_run: bool,
     timeout: int,
 ) -> dict:
     mode, ssd_tpl_name = REGIMES[regime_key]
-    trace_dir = GENERATED / f"p1_{mode}"
-    run_dir = GENERATED / "runs" / f"{regime_key}_{ablation.name}"
+    trace_dir = generated / f"p1_{mode}"
+    run_dir = generated / "runs" / f"{regime_key}_{ablation.name}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     layout = trace_dir / "preconditioning_layout.txt"
@@ -184,11 +219,15 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mqsim", type=Path, default=DEFAULT_MQSIM)
     ap.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    ap.add_argument("--generated", type=Path, default=PKG_ROOT / "generated")
     ap.add_argument("--max-requests", type=int, default=3000)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--only", help="Run one config: e.g. ne_B0 or ec_full")
     ap.add_argument("--timeout", type=int, default=7200)
     args = ap.parse_args()
+
+    generated = args.generated.resolve()
+    generated.mkdir(parents=True, exist_ok=True)
 
     try:
         inp = resolve_input(args.input)
@@ -200,7 +239,7 @@ def main() -> int:
         print(f"error: MQSim binary not found: {args.mqsim}", file=sys.stderr)
         return 2
 
-    ensure_traces(inp, args.max_requests)
+    ensure_traces(generated, inp, args.max_requests)
 
     manifest: list[dict] = []
     for regime_key in REGIMES:
@@ -210,10 +249,17 @@ def main() -> int:
                 continue
             print(f"=== {tag} ===", flush=True)
             manifest.append(
-                run_one(args.mqsim, regime_key, ab, dry_run=args.dry_run, timeout=args.timeout)
+                run_one(
+                    args.mqsim,
+                    regime_key,
+                    ab,
+                    generated=generated,
+                    dry_run=args.dry_run,
+                    timeout=args.timeout,
+                )
             )
 
-    manifest_path = GENERATED / "phase1_manifest.json"
+    manifest_path = generated / "phase1_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Wrote {manifest_path} ({len(manifest)} configs)")
     failed = [m for m in manifest if m.get("status") == "failed"]

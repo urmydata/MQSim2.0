@@ -10,21 +10,26 @@ TRACE_JSON="${TRACE_JSON:-/home/ubuntu/.cursor/projects/workspace/uploads/toolag
 GEN="$ROOT/experiments/kv_ssd/generated/asan_smoke"
 python3 "$ROOT/experiments/kv_ssd/convert_mooncake_trace.py" \
   --input "$TRACE_JSON" --output-dir "$GEN/p1_ec" --mode ec --max-requests 50
-RUN="$GEN/run"
+RUN="$GEN/run_ec_B0"
 mkdir -p "$RUN"
-python3 "$ROOT/experiments/kv_ssd/run_phase1.py" --mqsim "$ROOT/MQSim" --only ec_B0 \
-  --max-requests 50 --input "$TRACE_JSON" --dry-run >/dev/null
-# Re-use phase1 render (layout file + 95% occupancy target)
-python3 - <<'PY'
+python3 "$ROOT/experiments/kv_ssd/run_phase1.py" --mqsim "$ROOT/MQSim" \
+  --generated "$GEN" --only ec_B0 --max-requests 50 --input "$TRACE_JSON" \
+  --dry-run >/dev/null
+python3 - <<PY
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path("experiments/kv_ssd")))
-from run_phase1 import run_one, ABLATIONS, REGIMES
-from run_phase1 import DEFAULT_MQSIM, GENERATED
-run_one(DEFAULT_MQSIM, "ec", next(a for a in ABLATIONS if a.name == "B0"), dry_run=False, timeout=600)
+from run_phase1 import run_one, ABLATIONS, DEFAULT_MQSIM
+run_one(
+    DEFAULT_MQSIM,
+    "ec",
+    next(a for a in ABLATIONS if a.name == "B0"),
+    generated=Path("experiments/kv_ssd/generated/asan_smoke"),
+    dry_run=False,
+    timeout=600,
+)
 PY
-ASAN_RUN="$ROOT/experiments/kv_ssd/generated/runs/ec_B0"
-cd "$ASAN_RUN"
+cd "$RUN"
 ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=abort_on_error=1 \
   "$ROOT/MQSim" -i ssdconfig.xml -w workload.xml </dev/null
 echo "ASAN smoke completed OK"

@@ -5,6 +5,12 @@
 
 namespace SSD_Components
 {
+	namespace
+	{
+		constexpr sim_time_type kCompletedBatchRetentionNs = 300000000000ULL; // 300s sim time
+		constexpr std::size_t kMaxRetainedBatchRecords = 50000;
+	}
+
 	BatchRegistry::~BatchRegistry()
 	{
 		for (auto& p : batches_) {
@@ -45,8 +51,12 @@ namespace SSD_Components
 		BatchProgressTracker* b = Acquire(r->kvBatchId);
 		if (b->openRequests == 0) {
 			b->firstArrival = Simulator->Time();
+			b->arrivedReadPages = 0;
+			b->completedReadPages = 0;
+			b->lastClosedAt = 0;
 		}
 		b->openRequests++;
+		PruneCompletedBatches();
 	}
 
 	void BatchRegistry::OnReadPageCompleted(UserRequest* r)
@@ -54,7 +64,15 @@ namespace SSD_Components
 		if (r == nullptr || r->kvBatchId == 0) {
 			return;
 		}
-		auto it = batches_.find(r->kvBatchId);
+		OnReadPageCompletedByBatchId(r->kvBatchId);
+	}
+
+	void BatchRegistry::OnReadPageCompletedByBatchId(uint64_t batchId)
+	{
+		if (batchId == 0) {
+			return;
+		}
+		auto it = batches_.find(batchId);
 		if (it == batches_.end()) {
 			return;
 		}
@@ -75,8 +93,29 @@ namespace SSD_Components
 			b->openRequests--;
 		}
 		if (b->openRequests == 0) {
+			b->arrivedReadPages = 0;
 			b->completedReadPages = 0;
+			b->lastClosedAt = Simulator->Time();
 			b->firstArrival = 0;
+		}
+	}
+
+	void BatchRegistry::PruneCompletedBatches()
+	{
+		if (batches_.size() <= kMaxRetainedBatchRecords) {
+			return;
+		}
+		const sim_time_type now = Simulator->Time();
+		for (auto it = batches_.begin(); it != batches_.end();) {
+			const BatchProgressTracker* b = it->second;
+			if (b->openRequests == 0 && b->lastClosedAt != 0
+				&& now >= b->lastClosedAt
+				&& (now - b->lastClosedAt) >= kCompletedBatchRetentionNs) {
+				delete b;
+				it = batches_.erase(it);
+			} else {
+				++it;
+			}
 		}
 	}
 

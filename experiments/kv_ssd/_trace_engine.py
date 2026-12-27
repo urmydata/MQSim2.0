@@ -240,15 +240,21 @@ def convert_trace(
     total_lba_sectors = (watermark_bytes + SECTOR_BYTES - 1) // SECTOR_BYTES
     align_slack = (n_csa + n_swa) * PAGE_SECTORS + CSA_SWA_LBA_GAP_SECTORS
     csa_sectors_budget = _align_up_sectors(csa_sectors_need + n_csa * PAGE_SECTORS)
-    csa_region_limit, swa_region_start, _ = kv_lba_regions(csa_sectors_budget, 0)
-    swa_sectors_budget = (
-        _align_up_sectors(swa_sectors_need)
-        + n_swa * PAGE_SECTORS
-        + total_lba_sectors
-        + align_slack
-    )
+    swa_sectors_budget = _align_up_sectors(swa_sectors_need + n_swa * PAGE_SECTORS)
+    if csa_bytes + swa_bytes > 0:
+        csa_share = csa_bytes / working_set_bytes
+        csa_cap_sectors = _align_up_sectors(
+            int(total_lba_sectors * csa_share) + n_csa * PAGE_SECTORS
+        )
+        swa_cap_sectors = _align_up_sectors(
+            int(total_lba_sectors * (1.0 - csa_share)) + n_swa * PAGE_SECTORS + align_slack
+        )
+    else:
+        csa_cap_sectors = csa_sectors_budget
+        swa_cap_sectors = swa_sectors_budget
     csa_region_limit, swa_region_start, total_cap_sectors = kv_lba_regions(
-        csa_sectors_budget, swa_sectors_budget
+        max(csa_cap_sectors, csa_sectors_budget),
+        max(swa_cap_sectors, swa_sectors_budget),
     )
     cap_sectors = total_cap_sectors
 
@@ -348,13 +354,15 @@ def convert_trace(
                 return
             trace_lines.append(f"{t_ns} 0 {v.lba} {v.sectors} 2")
             sidecar_lines.append(
-                f"{batch_id} {v.size_class} 65535 NA"
+                f"0 {v.size_class} 65535 NA"
             )
             shard_trim_count += 1
             stats.shard_trims += 1
             stats.trace_lines += 1
 
         for key, size_class, sectors, prefix_depth in inserts:
+            if not on_shard(key, geo, shard_id, mode):
+                continue
             sz_bytes = sectors * SECTOR_BYTES
             while resident_bytes + sz_bytes > watermark_bytes and lru:
                 victim_k, _ = lru.popitem(last=False)
@@ -387,7 +395,7 @@ def convert_trace(
                         continue
                 trace_lines.append(f"{t_ns} 0 {lba} {sectors} 0")
                 sidecar_lines.append(
-                    f"{batch_id} {size_class} {ruh} {lifetime_class(ruh, size_class)}"
+                    f"0 {size_class} {ruh} {lifetime_class(ruh, size_class)}"
                 )
                 shard_write_count += 1
                 stats.shard_writes += 1

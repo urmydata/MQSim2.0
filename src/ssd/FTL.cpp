@@ -467,6 +467,7 @@ namespace SSD_Components
 						page_no_per_block,
 						over_provisioning_ratio,
 						Address_Mapping_Unit,
+						BlockManager,
 						GC_and_WL_Unit,
 						preconditioning_seed,
 						lpa_set_for_preconditioning,

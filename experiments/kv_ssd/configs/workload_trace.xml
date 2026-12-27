@@ -19,7 +19,7 @@
 			<Enable_Batch_Logging>true</Enable_Batch_Logging>
 			<Batch_Log_Path>{{BATCH_LOG_PREFIX}}</Batch_Log_Path>
 			<Percentage_To_Be_Executed>100</Percentage_To_Be_Executed>
-			<Relay_Count>1</Relay_Count>
+			<Relay_Count>2</Relay_Count>
 			<Time_Unit>NANOSECOND</Time_Unit>
 			<FDPReclaimGroupIdentifier>0</FDPReclaimGroupIdentifier>
 			<FDPPlacementHandle>0</FDPPlacementHandle>

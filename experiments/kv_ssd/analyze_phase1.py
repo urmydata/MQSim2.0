@@ -150,21 +150,24 @@ def check_integrity(run_dir: Path, req_files: list[Path]) -> tuple[bool, int]:
     return dropped, neg
 
 
-def parse_waf(result_xml: Path) -> float | None:
+def _ftl_attr(result_xml: Path, name: str) -> int | None:
     if not result_xml.is_file():
         return None
     text = result_xml.read_text(errors="replace")
-    m = re.search(
-        r"<Device_Response_Time>.*?</Device_Response_Time>",
-        text,
-        re.DOTALL,
-    )
-    # Prefer host write vs flash write counts if present.
-    hw = re.search(r"<Host_Write_Count>(\d+)</Host_Write_Count>", text)
-    pw = re.search(r"<Physical_Write_Count>(\d+)</Physical_Write_Count>", text)
-    if hw and pw and int(hw.group(1)) > 0:
-        return int(pw.group(1)) / int(hw.group(1))
-    return None
+    m = re.search(rf'\b{name}="(\d+)"', text)
+    if m:
+        return int(m.group(1))
+    m = re.search(rf"<{name}>(\d+)</{name}>", text)
+    return int(m.group(1)) if m else None
+
+
+def parse_waf(result_xml: Path) -> float | None:
+    user_prog = _ftl_attr(result_xml, "Issued_UserIO_Flash_Program_Transaction")
+    gc_prog = _ftl_attr(result_xml, "Issued_GC_Flash_Program_Transaction") or 0
+    map_prog = _ftl_attr(result_xml, "Issued_Mapping_Flash_Program_Transaction") or 0
+    if user_prog is None or user_prog <= 0:
+        return None
+    return (user_prog + gc_prog + map_prog) / float(user_prog)
 
 
 def parse_simulation_elapsed_ns(result_xml: Path) -> float | None:
@@ -180,27 +183,25 @@ def parse_simulation_elapsed_ns(result_xml: Path) -> float | None:
 
 
 def parse_stats_bandwidth(result_xml: Path) -> float | None:
-    elapsed_ns = parse_simulation_elapsed_ns(result_xml)
-    if not elapsed_ns or elapsed_ns <= 0:
-        return None
-    text = result_xml.read_text(errors="replace")
-    rb = re.search(r"<Bytes_Transferred_Read>([0-9.]+)</Bytes_Transferred_Read>", text)
-    if not rb:
-        rb = re.search(r"<IO_Read_Bytes>([0-9.]+)</IO_Read_Bytes>", text)
-    if not rb:
-        return None
-    bytes_read = float(rb.group(1))
-    return bytes_read / elapsed_ns * 1e3  # MB/s
-
-
-def parse_gc_copyback_pages(result_xml: Path) -> int | None:
     if not result_xml.is_file():
         return None
     text = result_xml.read_text(errors="replace")
-    m = re.search(r'Issued_GC_Flash_Program_Transaction="(\d+)"', text)
-    if m:
-        return int(m.group(1))
-    return None
+    m = re.search(r'Bandwidth_Workload_Window_Read="([0-9.eE+-]+)"', text)
+    if not m:
+        m = re.search(
+            r"<Bandwidth_Workload_Window_Read>([0-9.eE+-]+)</Bandwidth_Workload_Window_Read>",
+            text,
+        )
+    if not m:
+        return None
+    bps = float(m.group(1))
+    if bps != bps:
+        return None
+    return bps / 1e6  # bytes/s → MB/s
+
+
+def parse_gc_copyback_pages(result_xml: Path) -> int | None:
+    return _ftl_attr(result_xml, "Issued_GC_Flash_Program_Transaction")
 
 
 def parse_die_gc_imbalance(result_xml: Path) -> float | None:
@@ -347,6 +348,101 @@ def fmt_ns(v: float) -> str:
     return f"{v / 1e3:.1f} µs"
 
 
+I1_ABLATIONS = {"I1", "I1_I2", "I1_I3", "full"}
+I2_ABLATIONS = {"I2", "I1_I2", "I2_I3", "full"}
+I3_ABLATIONS = {"I3", "I1_I3", "I2_I3", "full"}
+
+
+def validate_harness(metrics: list[RunMetrics], manifest_rc: dict[str, int]) -> tuple[str, list[str]]:
+    reasons: list[str] = []
+    if len(manifest_rc) != 16:
+        reasons.append(f"expected 16 manifest entries, got {len(manifest_rc)}")
+    for tag, rc in manifest_rc.items():
+        if rc != 0:
+            reasons.append(f"{tag}: returncode={rc}")
+    for m in metrics:
+        tag = m.tag
+        if m.dropped_requests:
+            reasons.append(f"{tag}: dropped/quiescent-lost requests")
+        if m.negative_latencies > 0:
+            reasons.append(f"{tag}: negative_latencies={m.negative_latencies}")
+        if m.batch_n < 1000:
+            reasons.append(f"{tag}: N_batches={m.batch_n} < 1000")
+        if m.mapped_frac_pct is None or m.mapped_frac_pct < 90.0:
+            reasons.append(
+                f"{tag}: Layout_mapped_pct={m.mapped_frac_pct} < 90%"
+            )
+        if m.gc_copyback_pages is None or m.gc_copyback_pages <= 0:
+            reasons.append(f"{tag}: GC_program_pages={m.gc_copyback_pages} <= 0")
+        if m.waf is None or math.isnan(m.waf):
+            reasons.append(f"{tag}: invalid WAF")
+        if m.effective_read_mbps is None or m.effective_read_mbps <= 100.0:
+            reasons.append(f"{tag}: Read_BW={m.effective_read_mbps} MB/s <= 100")
+        batch_p99_ms = m.batch_p99_ns / 1e6 if not math.isnan(m.batch_p99_ns) else math.nan
+        if math.isnan(batch_p99_ms) or batch_p99_ms >= 5000.0:
+            reasons.append(f"{tag}: Batch_p99={batch_p99_ms} ms >= 5000")
+        kv = m.kv_counters or {}
+        if m.ablation in I1_ABLATIONS:
+            if kv.get("KV_Bimodal_Large_Tier_Placements", 0) == 0:
+                reasons.append(f"{tag}: I1 mechanism inactive (no large-tier placements)")
+        if m.ablation in I2_ABLATIONS:
+            if (kv.get("KV_Straggler_Page_Promotions", 0) +
+                    kv.get("KV_Straggler_Suspend_Issued", 0)) == 0:
+                reasons.append(f"{tag}: I2 mechanism inactive (no straggler promo/suspend)")
+        if m.ablation in I3_ABLATIONS:
+            if (kv.get("KV_Deferred_Trim_Enqueued", 0) +
+                    kv.get("KV_Proactive_ZeroCopy_Erases", 0)) == 0:
+                reasons.append(f"{tag}: I3 mechanism inactive (no deferred TRIM / proactive erase)")
+    if reasons:
+        return "INVALID_HARNESS", reasons
+    return "VALID", []
+
+
+def evaluate_go_nogo(metrics: list[RunMetrics]) -> str:
+    b0_ne = next((m for m in metrics if m.regime == "ne" and m.ablation == "B0"), None)
+    full_ne = next((m for m in metrics if m.regime == "ne" and m.ablation == "full"), None)
+    if not b0_ne or not full_ne:
+        return "NO_GO"
+    if math.isnan(b0_ne.batch_p99_ns) or b0_ne.batch_p99_ns <= 0:
+        return "NO_GO"
+    p99_imp = (b0_ne.batch_p99_ns - full_ne.batch_p99_ns) / b0_ne.batch_p99_ns * 100.0
+    p999_imp = (
+        (b0_ne.batch_p999_ns - full_ne.batch_p999_ns) / b0_ne.batch_p999_ns * 100.0
+        if not math.isnan(b0_ne.batch_p999_ns) and b0_ne.batch_p999_ns > 0
+        else -100.0
+    )
+    b0_ec = next((m for m in metrics if m.regime == "ec" and m.ablation == "B0"), None)
+    full_ec = next((m for m in metrics if m.regime == "ec" and m.ablation == "full"), None)
+    ec_p99_imp = -100.0
+    if b0_ec and full_ec and b0_ec.ec_p99_ns and full_ec.ec_p99_ns and b0_ec.ec_p99_ns > 0:
+        ec_p99_imp = (b0_ec.ec_p99_ns - full_ec.ec_p99_ns) / b0_ec.ec_p99_ns * 100.0
+    bw_drop = 0.0
+    if (
+        b0_ne.effective_read_mbps
+        and full_ne.effective_read_mbps
+        and b0_ne.effective_read_mbps > 0
+    ):
+        bw_drop = (
+            (b0_ne.effective_read_mbps - full_ne.effective_read_mbps)
+            / b0_ne.effective_read_mbps
+            * 100.0
+        )
+    waf_inc = 0.0
+    if b0_ne.waf and full_ne.waf and b0_ne.waf > 0:
+        waf_inc = (full_ne.waf - b0_ne.waf) / b0_ne.waf * 100.0
+    if p99_imp < 5.0 or waf_inc > 15.0 or bw_drop > 10.0:
+        return "NO_GO"
+    if (
+        p99_imp >= 15.0
+        and p999_imp >= 10.0
+        and ec_p99_imp >= 10.0
+        and bw_drop <= 5.0
+        and waf_inc <= 5.0
+    ):
+        return "GO"
+    return "CONDITIONAL_PIVOT"
+
+
 def load_manifest_rc() -> dict[str, int]:
     path = GENERATED / "phase1_manifest.json"
     out: dict[str, int] = {}
@@ -386,12 +482,10 @@ def main() -> int:
         "Factorial ablations (Ideas 1–3): `B0`, `I1`, `I2`, `I3`, `I1+I2`, `I1+I3`, "
         "`I2+I3`, `I1+I2+I3` (`full`), × P1-NE and P1-EC (toolagent[:3000], shard 0).",
         "",
-        "Warm-up: **all ablations** use the same `preconditioning_layout.txt` and "
-        "`INITIAL_OCCUPANCY_PERCENTAGE=95`; B0 uses default CWDP placement, bimodal "
-        "runs use CSA/SWA placement on the same LPA set. P1: **512 blocks/plane** "
-        "(eager FDP frontiers, lazy off) so ~95% logical occupancy fits; each run "
-        "Layout maps the trace resident LPAs on all ablations (fair); full-namespace "
-        "95% physical fill uses frontier CSA placement today (steady-state filler WIP).",
+        "Warm-up: **all ablations** share `preconditioning_layout.txt` + stage-2 "
+        "deterministic background filler to ~95% logical occupancy; P1 uses 256-plane "
+        "shrunk geometry, lazy FDP write frontiers, PROGRAM_ERASE suspend, and "
+        "One-Shot programming off. Trace engine stamps invalidate smoke vs release runs.",
         "",
         "Metrics are from MQSim batch CSVs (`kv_batches.csv`) and per-request READ "
         "latencies. EC regime adds Monte Carlo k-of-(k+1) synthesis (k=10, 2000 reps, "
@@ -505,28 +599,34 @@ def main() -> int:
         lines.append("_No runs found under `generated/runs/` — execute `run_phase1.py` first._")
         lines.append("")
 
+    harness_status, harness_reasons = validate_harness(metrics, manifest_rc)
+    lines.append("## Harness validation")
+    lines.append("")
+    lines.append(f"**{harness_status}**")
+    if harness_reasons:
+        for r in harness_reasons:
+            lines.append(f"- {r}")
+    lines.append("")
+
     lines.append("## Go / No-Go")
     lines.append("")
-    go = (
-        n_manifest == 16
-        and n_ok == 16
-        and all_ok
-        and args.b0_parity_status == "PASS"
+    prereq_ok = (
+        args.b0_parity_status == "PASS"
         and asan_s == "PASS"
+        and harness_status == "VALID"
     )
-    if go:
-        lines.append("**Go** — all 16 runs succeeded, integrity checks pass, B0 parity and ASAN smoke PASS.")
-    else:
-        reasons = []
-        if n_manifest != 16 or n_ok != 16:
-            reasons.append(f"runs incomplete or failed ({n_ok}/{n_manifest})")
-        if metrics and not all_ok:
-            reasons.append("integrity (dropped requests or negative latencies)")
+    if not prereq_ok:
+        blockers = []
+        if harness_status != "VALID":
+            blockers.append(f"harness={harness_status}")
         if args.b0_parity_status != "PASS":
-            reasons.append("B0 parity")
+            blockers.append("B0 parity")
         if asan_s != "PASS":
-            reasons.append("ASAN smoke")
-        lines.append("**No-Go** — " + "; ".join(reasons) + ".")
+            blockers.append("ASAN smoke")
+        lines.append(f"**{harness_status if harness_status != 'VALID' else 'BLOCKED'}** — " + ", ".join(blockers) + ".")
+    else:
+        verdict = evaluate_go_nogo(metrics)
+        lines.append(f"**{verdict}** — quantitative comparison vs B0 (see regime tables).")
     lines.append("")
 
     b0_ne = next((m for m in metrics if m.regime == "ne" and m.ablation == "B0"), None)

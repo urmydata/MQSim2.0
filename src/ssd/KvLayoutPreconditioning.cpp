@@ -1,9 +1,14 @@
 #include "KvLayoutPreconditioning.h"
 
 #include <fstream>
+#include <algorithm>
+#include <limits>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include "../nvm_chip/FlashMemory/PhysicalPageAddress.h"
 #include "../utils/StringTools.h"
 #include "AddressMappingUnitPageLevel.h"
 #include "DeviceParameterSet.h"
@@ -34,6 +39,43 @@ namespace SSD_Components
 			return static_cast<uint16_t>(v);
 		}
 
+		static void log_plane_free_block_stats(FlashBlockManagerBase* block_manager)
+		{
+			if (block_manager == nullptr) {
+				return;
+			}
+			const auto& flash = DeviceParameterSet::Flash_Parameters;
+			const unsigned int channels = DeviceParameterSet::Flash_Channel_Count;
+			const unsigned int chips = DeviceParameterSet::Chip_No_Per_Channel;
+			const unsigned int dies = flash.Die_No_Per_Chip;
+			const unsigned int planes = flash.Plane_No_Per_Die;
+			unsigned int min_free = std::numeric_limits<unsigned int>::max();
+			unsigned int max_free = 0;
+			uint64_t sum = 0;
+			uint64_t count = 0;
+			for (unsigned int ch = 0; ch < channels; ch++) {
+				for (unsigned int chip = 0; chip < chips; chip++) {
+					for (unsigned int die = 0; die < dies; die++) {
+						for (unsigned int plane = 0; plane < planes; plane++) {
+							NVM::FlashMemory::PhysicalPageAddress addr;
+							addr.ChannelID = static_cast<flash_channel_ID_type>(ch);
+							addr.ChipID = static_cast<flash_chip_ID_type>(chip);
+							addr.DieID = static_cast<flash_die_ID_type>(die);
+							addr.PlaneID = static_cast<flash_plane_ID_type>(plane);
+							const unsigned int pool = block_manager->GetPoolSize(addr);
+							min_free = std::min(min_free, pool);
+							max_free = std::max(max_free, pool);
+							sum += pool;
+							count++;
+						}
+					}
+				}
+			}
+			const double avg = count > 0 ? static_cast<double>(sum) / static_cast<double>(count) : 0.0;
+			PRINT_MESSAGE("KV preconditioning plane free blocks: min=" << (count > 0 ? min_free : 0u)
+				<< " avg=" << avg << " max=" << max_free)
+		}
+
 		static void trimToken(std::string& c)
 		{
 			while (!c.empty() && std::isspace(static_cast<unsigned char>(c.back()))) {
@@ -52,6 +94,7 @@ namespace SSD_Components
 		unsigned int page_no_per_block,
 		double over_provisioning_ratio,
 		AddressMappingUnitBase* address_mapping_unit,
+		FlashBlockManagerBase* block_manager,
 		GCAndWLUnitBase* gc_and_wl_unit,
 		int& preconditioning_seed,
 		std::map<LPA_type, page_status_type>& lpa_union_out,
@@ -144,6 +187,34 @@ namespace SSD_Components
 				}
 			}
 		}
+		const LPA_type layout_lp_count = static_cast<LPA_type>(lpa_union_out.size());
+		const LPA_type filler_target = target_logical_pages > layout_lp_count
+			? target_logical_pages - layout_lp_count
+			: 0;
+		if (filler_target > 0) {
+			std::vector<LPA_type> candidates;
+			for (LPA_type lpa = 0; lpa < capacity; lpa++) {
+				if (seen_lp.find(lpa) == seen_lp.end()) {
+					candidates.push_back(lpa);
+				}
+			}
+			std::mt19937 rng(static_cast<uint32_t>(preconditioning_seed ^ 0x5eedU));
+			std::shuffle(candidates.begin(), candidates.end(), rng);
+			const LPA_type take = std::min(filler_target, static_cast<LPA_type>(candidates.size()));
+			std::map<LPA_type, page_status_type> filler_lp;
+			for (LPA_type i = 0; i < take; i++) {
+				const LPA_type lpa = candidates[static_cast<std::size_t>(i)];
+				filler_lp[lpa] = FULL_PROGRAMMED_PAGE;
+				lpa_union_out[lpa] = FULL_PROGRAMMED_PAGE;
+				seen_lp.insert(lpa);
+			}
+			if (!filler_lp.empty()) {
+				const FDPPlacementIdentifierType cold_bg_placement(0, 1);
+				page_level->AllocateAddressPreconditioning(
+					stream_id, filler_lp, steadystate, cold_bg_placement, preconditioning_seed);
+			}
+		}
+
 		for (const auto& [ruh, lpa_set] : csa_by_ruh) {
 			if (lpa_set.empty()) {
 				continue;
@@ -160,13 +231,17 @@ namespace SSD_Components
 			}
 		}
 
-		mapped_pages_out = address_mapping_unit->VerifyPreconditionedState(
-			stream_id, static_cast<LPA_type>(lpa_union_out.size()));
+		const LPA_type verify_target = target_logical_pages > layout_lp_count
+			? target_logical_pages
+			: layout_lp_count;
+		mapped_pages_out = address_mapping_unit->VerifyPreconditionedState(stream_id, verify_target);
+
+		log_plane_free_block_stats(block_manager);
 
 		const double mapped_frac = static_cast<double>(mapped_pages_out)
 			/ static_cast<double>(capacity > 0 ? capacity : 1);
 		PRINT_MESSAGE("KV layout preconditioning stream " << stream_id << ": "
-			<< lpa_union_out.size() << " layout LPAs from " << layout_path
+			<< layout_lp_count << " layout LPAs from " << layout_path
 			<< ", target " << target_logical_pages << " LPAs, mapped " << mapped_pages_out
 			<< " (" << (mapped_frac * 100.0) << "% of logical capacity)")
 

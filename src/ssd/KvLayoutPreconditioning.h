@@ -8,6 +8,7 @@
 #include "../sim/Sim_Defs.h"
 #include "AddressMappingUnitBase.h"
 #include "FDPPlacementIdentifierType.h"
+#include "FlashBlockManagerBase.h"
 #include "GCAndWLUnitBase.h"
 #include "Stats.h"
 
@@ -21,6 +22,7 @@ namespace SSD_Components
 		unsigned int page_no_per_block,
 		double over_provisioning_ratio,
 		AddressMappingUnitBase* address_mapping_unit,
+		FlashBlockManagerBase* block_manager,
 		GCAndWLUnitBase* gc_and_wl_unit,
 		int& preconditioning_seed,
 		std::map<LPA_type, page_status_type>& lpa_union_out,
