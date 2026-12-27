@@ -368,7 +368,8 @@ LINKED_CURRENT_ONLY := \
 	test_oneshot_expiration_deadline_match \
 	test_trace_based_fdp_placement_propagation \
 	test_hostio_request_placement_default \
-	test_synthetic_inter_arrival_time
+	test_synthetic_inter_arrival_time \
+	test_deferred_trim_gc_lock
 
 LINKED := $(LINKED_DIFFERENTIAL) $(LINKED_CURRENT_ONLY)
 
@@ -1269,6 +1270,19 @@ TU_test_overfull_drain_gc_barrier = \
 	ssd/TSUBase.cpp \
 	utils/HelperFunctions.cpp \
 	$(TU_test_plane_allocation_groups)
+
+# Deferred TRIM is a branch-local KV path, so this test is current-only.
+TU_test_deferred_trim_gc_lock = \
+	ssd/DeviceParameterSet.cpp \
+	ssd/ONFITimingProfiles.cpp \
+	ssd/ONFIConventionalTimingProfile.cpp \
+	ssd/SCATimingProfile.cpp \
+	nvm_chip/FlashMemory/FlashParameterSet.cpp \
+	ssd/FlashBlockManagerFDP.cpp \
+	ssd/KvLayoutPreconditioning.cpp \
+	ssd/BatchProgressTracker.cpp \
+	ssd/UserRequest.cpp \
+	$(TU_test_overfull_drain_gc_barrier)
 
 TU_test_oneshot_seal_page_accounting = \
 	ssd/FlashBlockManagerFDP.cpp \

@@ -622,6 +622,19 @@ namespace SSD_Components
 		}
 
 		if (transaction->source == Transaction_Source_Type::USERIO) {
+			transaction->kvNandCompleteNs = Simulator->Time();
+			/* Writes are unlinked at dispatch and the UserRequest may already
+			 * be deleted, so userIORequest is dangling. Reads stay linked
+			 * until this completion. */
+			if (transaction->type == Transaction_Type::READ
+				&& transaction->userIORequest != nullptr
+				&& static_cast<NVMTransactionFlashRD*>(transaction)->RelatedWrite == nullptr) {
+				transaction->userIORequest->kvNandCompleteNs = Simulator->Time();
+				if (transaction->kvNandIssueNs != 0
+					&& transaction->userIORequest->kvNandIssueNs == 0) {
+					transaction->userIORequest->kvNandIssueNs = transaction->kvNandIssueNs;
+				}
+			}
 			self->broadcastUserMemoryTransactionServicedSignal(transaction);
 		}
 
@@ -810,6 +823,19 @@ namespace SSD_Components
 		Data_Cache_Simulation_Event_Type eventType = static_cast<Data_Cache_Simulation_Event_Type>(ev->Type);
 
 		MemoryTransferInfo* transfer_inf = static_cast<MemoryTransferInfo*>(ev->Parameters);
+		if (transfer_inf->StagedTransactions != nullptr) {
+			/* Stamp staging completion before the USERIO finish path below.
+			 * A cache hit can complete and delete the UserRequest while these
+			 * flash transactions still hold userIORequest. */
+			for (NVMTransactionFlashWR* tr : *transfer_inf->StagedTransactions) {
+				/* This event is what later acknowledges the write, so the
+				 * UserRequest is still alive here even though the flash
+				 * transaction was unlinked at dispatch. */
+				if (tr->userIORequest != nullptr) {
+					tr->userIORequest->kvStagingDoneNs = Simulator->Time();
+				}
+			}
+		}
 		switch (eventType)
 		{
 		case Data_Cache_Simulation_Event_Type::MEMORY_READ_FOR_USERIO_FINISHED:

@@ -60,6 +60,7 @@ private:
 	std::ofstream kv_batch_log_;
 	unsigned long kv_request_seq_ = 0;
 	std::unordered_map<uint64_t, unsigned int> batch_expected_;
+	std::unordered_map<uint64_t, unsigned int> batch_expected_base_;
 	std::unordered_map<uint64_t, unsigned int> batch_completed_;
 	std::unordered_map<uint64_t, unsigned int> batch_read_;
 	std::unordered_map<uint64_t, unsigned int> batch_write_;

@@ -191,6 +191,9 @@ namespace SSD_Components
 		unsigned long KV_Deferred_Trim_Enqueued = 0;
 		unsigned long KV_Deferred_Trim_Applied = 0;
 		unsigned long KV_Deferred_Trim_Superseded = 0;
+		unsigned long KV_Trim_Invalidate_Calls = 0;
+		unsigned long KV_Trim_GcLock_Hits = 0;
+		unsigned long KV_Trim_GcLock_Dropped = 0;
 		unsigned long KV_Straggler_Page_Promotions = 0;
 		unsigned long KV_Straggler_Suspend_Issued = 0;
 		unsigned long KV_Straggler_Suspend_Capped = 0;

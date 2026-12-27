@@ -119,6 +119,7 @@ void IOFlowTraceBased::LoadSidecar()
 			max_batch_id_ = row.batchId;
 		}
 		if (row.batchId != 0) {
+			batch_expected_base_[row.batchId]++;
 			batch_expected_[row.batchId]++;
 		}
 	}
@@ -256,6 +257,14 @@ HostIORequest *IOFlowTraceBased::GenerateNextRequest()
 			request->kvBatchId = 0;
 		} else {
 			request->kvBatchId = row.batchId + static_cast<uint64_t>(replay_counter) * (max_batch_id_ + 1);
+			/* Replay offsets the sidecar batch id. Expected counts were loaded
+			 * only for the first pass, so later relays never reached done==expected
+			 * and were omitted from kv_batches.csv. Register the offset id from
+			 * the first-pass count the first time that batch is seen. */
+			if (batch_expected_.find(request->kvBatchId) == batch_expected_.end()
+				&& batch_completed_.find(request->kvBatchId) == batch_completed_.end()) {
+				batch_expected_[request->kvBatchId] = batch_expected_base_[row.batchId];
+			}
 		}
 		request->kvSizeClass = row.sizeClass;
 		request->kvHintPresent = false;
@@ -331,7 +340,15 @@ void IOFlowTraceBased::UpdateBatchOnCompletion(const HostIORequest* request, sim
 	const unsigned done = ++batch_completed_[bid];
 	const unsigned expected = batch_expected_.count(bid) ? batch_expected_[bid] : 0;
 	if (expected > 0 && done == expected) {
+		if (completion_ns < batch_first_arrival_[bid]) {
+			PRINT_ERROR("KV batch latency underflow: batch " << bid
+				<< " completion " << completion_ns
+				<< " < first arrival " << batch_first_arrival_[bid])
+		}
 		const sim_time_type lat = completion_ns - batch_first_arrival_[bid];
+		if (lat >= (1ULL << 62)) {
+			PRINT_ERROR("KV batch latency wrap: batch " << bid << " latency_ns=" << lat)
+		}
 		kv_batch_log_ << flow_id << "," << bid << "," << expected << "," << done << ","
 			<< batch_read_[bid] << "," << batch_write_[bid] << "," << batch_trim_[bid] << ","
 			<< batch_first_arrival_[bid] << "," << completion_ns << "," << lat << ",1\n";
@@ -369,8 +386,20 @@ void IOFlowTraceBased::nvmeConsumeIoRequest(CompletionQueueEntry *io_request)
 {
 	HostIORequest* request = nvme_software_request_queue[io_request->Command_Identifier];
 	if (request != nullptr) {
+		if (Simulator->Time() < request->Arrival_time) {
+			PRINT_ERROR("KV request latency underflow: completion " << Simulator->Time()
+				<< " < arrival " << request->Arrival_time)
+		}
+		if (Simulator->Time() < request->Enqueue_time) {
+			PRINT_ERROR("KV request device-response underflow: completion " << Simulator->Time()
+				<< " < enqueue " << request->Enqueue_time)
+		}
 		const sim_time_type device_response = Simulator->Time() - request->Enqueue_time;
 		const sim_time_type end_to_end = Simulator->Time() - request->Arrival_time;
+		if (end_to_end >= (1ULL << 62) || device_response >= (1ULL << 62)) {
+			PRINT_ERROR("KV request latency wrap: end_to_end_ns=" << end_to_end
+				<< " device_response_ns=" << device_response)
+		}
 		LogKvRequestRow(request, device_response, end_to_end);
 		UpdateBatchOnCompletion(request, Simulator->Time());
 	}
@@ -475,6 +504,11 @@ void IOFlowTraceBased::ExecuteSimulatorEvent(MQSimEngine::SimEvent* event)
 				trace_file.close();
 				trace_file.open(trace_file_path);
 				replay_counter++;
+				if (replay_counter >= total_replay_no) {
+					PRINT_ERROR("Trace replay exceeded Relay_Count=" << total_replay_no
+						<< " after generating " << STAT_generated_request_count
+						<< " of " << total_requests_to_be_generated << " requests")
+				}
 				sidecar_index_ = 0;
 				time_offset = Simulator->Time();
 				std::getline(trace_file, trace_line);

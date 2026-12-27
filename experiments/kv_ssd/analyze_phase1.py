@@ -43,8 +43,18 @@ KV_COUNTER_KEYS = [
     "KV_Deferred_Trim_Enqueued",
     "KV_Deferred_Trim_Applied",
     "KV_Deferred_Trim_Superseded",
+    "KV_Trim_Invalidate_Calls",
+    "KV_Trim_GcLock_Hits",
+    "KV_Trim_GcLock_Dropped",
     "KV_Proactive_ZeroCopy_Erases",
 ]
+
+# Batch latency definition used by every p99 / p99.9 number in this file:
+#   start = min Arrival_time of sidecar-tagged requests in the batch
+#   end   = completion time of the last request of that batch
+#   batch_latency_ns = end - start
+# Only batches with complete==1 are included. Writes and TRIMs use batchId 0
+# and are excluded from batch membership.
 
 
 @dataclass
@@ -198,22 +208,22 @@ def count_trim_requests(req_files: list[Path]) -> int:
 
 
 def parse_chip_busy_pct(result_xml: Path) -> float | None:
+    """Mean chip-busy percent from FlashChip Fraction_of_Time_Idle.
+
+    Fraction_of_Time_in_Execution can exceed 1 because MQSim accumulates
+    per-interval execution without capping at wall time. Idle is the
+    chip-level residual and is the occupancy metric used for the sweep.
+    """
     if not result_xml.is_file():
         return None
     text = result_xml.read_text(errors="replace")
-    busy_fracs: list[float] = []
-    for m in re.finditer(
-        r'Fraction_of_Time_in_Execution="([0-9.]+)"[^/]*Fraction_of_Time_in_DataXfer="([0-9.]+)"'
-        r'[^/]*Fraction_of_Time_in_DataXfer_and_Execution="([0-9.]+)"',
-        text,
-    ):
-        exec_f = float(m.group(1))
-        xfer_f = float(m.group(2))
-        both_f = float(m.group(3))
-        busy_fracs.append(exec_f + xfer_f + both_f)
-    if not busy_fracs:
+    idle_fracs = [float(x) for x in re.findall(r'Fraction_of_Time_Idle="([0-9.eE+-]+)"', text)]
+    if not idle_fracs:
         return None
-    return sum(busy_fracs) / len(busy_fracs) * 100.0
+    busy = []
+    for idle in idle_fracs:
+        busy.append(max(0.0, min(1.0, 1.0 - idle)) * 100.0)
+    return sum(busy) / len(busy)
 
 
 def read_run_stamp(run_dir: Path) -> dict:
@@ -237,6 +247,25 @@ def verify_run_stamp(run_dir: Path, suite: dict | None) -> list[str]:
                 f"{run_dir.name}: stamp mismatch on {key} "
                 f"(run={local.get(key)!r} suite={suite.get(key)!r})"
             )
+    if local.get("run_tag") != "release":
+        issues.append(f"{run_dir.name}: run_tag={local.get('run_tag')!r} is not release")
+    suite_traces = (suite.get("trace_engine_stamp") or {}).get("traces")
+    local_traces = (local.get("trace_engine_stamp") or {}).get("traces")
+    if not suite_traces or not local_traces:
+        issues.append(f"{run_dir.name}: stamp missing trace file hash/slice/op count")
+    elif local_traces != suite_traces:
+        issues.append(f"{run_dir.name}: trace identity mismatch vs suite stamp")
+    expected_parts = [
+        str(suite.get("git_commit", ""))[:12],
+        str(suite.get("run_tag", "")),
+        str(suite.get("trace_stamp_hash", "")),
+        run_dir.name,
+    ]
+    path_s = str(run_dir.resolve())
+    if not all(part and part in path_s for part in expected_parts):
+        issues.append(
+            f"{run_dir.name}: output path {path_s} is not keyed by commit+run_tag+stamp"
+        )
     return issues
 
 
@@ -454,7 +483,6 @@ def analyze_run(run_dir: Path, *, suite: dict | None = None) -> RunMetrics | Non
     req_files = list(run_dir.glob("*.kv_requests.csv"))
     batch_lat = read_completed_batches(batch_files[0]) if batch_files else []
     read_lat = read_read_latencies(req_files[0]) if req_files else []
-    read_lat = [x for x in read_lat if x < 2**62]
 
     result_xml = run_dir / "workload_scenario_1.xml"
     waf = parse_waf(result_xml)
@@ -492,6 +520,21 @@ def analyze_run(run_dir: Path, *, suite: dict | None = None) -> RunMetrics | Non
 
     dropped = check_dropped_in_logs(run_dir)
     wrap_neg, logic_bad, _samples = check_request_latency_integrity(req_files, sim_ns)
+    if batch_files:
+        with batch_files[0].open() as bf:
+            for row in csv.DictReader(bf):
+                if row.get("complete") != "1":
+                    continue
+                try:
+                    lat = int(row["batch_latency_ns"])
+                    first = int(row["first_arrival_ns"])
+                    last = int(row["last_completion_ns"])
+                except (KeyError, ValueError):
+                    logic_bad += 1
+                    continue
+                if last < first or lat >= 2**62 or (sim_ns and lat > sim_ns * 1.05):
+                    wrap_neg += 1
+                    logic_bad += 1
     kv = parse_kv_counters(result_xml)
     rc = 0
     stderr = run_dir / "mqsim_stdout.txt"
@@ -605,6 +648,11 @@ def validate_harness(metrics: list[RunMetrics], manifest_rc: dict[str, int]) -> 
             reasons.append(
                 f"{tag}: serviced {m.flow_serviced} < generated {m.flow_generated}"
             )
+        expected_ops = 157690 if m.regime == "ne" else 241650
+        if m.flow_serviced != expected_ops or m.flow_generated != expected_ops:
+            reasons.append(
+                f"{tag}: ops {m.flow_serviced}/{m.flow_generated} != expected {expected_ops}"
+            )
         batch_p99_ms = m.batch_p99_ns / 1e6 if not math.isnan(m.batch_p99_ns) else math.nan
         if math.isnan(batch_p99_ms) or batch_p99_ms >= 5000.0:
             reasons.append(f"{tag}: Batch_p99={batch_p99_ms} ms >= 5000")
@@ -693,6 +741,7 @@ def load_manifest(generated: Path | None = None) -> tuple[dict | None, Path | No
 
 
 def main() -> int:
+    global GENERATED
     ap = argparse.ArgumentParser()
     ap.add_argument("--generated", type=Path, default=GENERATED)
     ap.add_argument("--runs-dir", type=Path, default=None)
@@ -701,19 +750,41 @@ def main() -> int:
     ap.add_argument("--b0-parity-status", type=str, default="UNVERIFIED")
     args = ap.parse_args()
 
-    global GENERATED
     GENERATED = args.generated.resolve()
+
     suite, runs_root, manifest_rc, manifest_dirs = load_manifest(GENERATED)
+    if suite:
+        stamped = (suite.get("trace_engine_stamp") or {}).get("traces")
+        gen_root = Path(suite.get("generated_root") or GENERATED)
+        try:
+            sys.path.insert(0, str(PKG_ROOT))
+            from run_phase1 import trace_file_identity  # noqa: WPS433
+
+            live = trace_file_identity(gen_root)
+        except Exception as exc:  # noqa: BLE001
+            live = None
+            stamp_issues_live = [f"could not recompute live trace identity: {exc}"]
+        else:
+            stamp_issues_live = []
+            if not stamped:
+                stamp_issues_live.append("suite stamp missing traces hash/slice/op count")
+            elif stamped != live:
+                stamp_issues_live.append(
+                    "suite stamp traces do not match live kv.trace/sidecar hashes"
+                )
+    else:
+        stamp_issues_live = ["manifest missing suite stamp"]
     runs_dir = args.runs_dir if args.runs_dir else (runs_root or GENERATED / "runs")
-    stamp_issues: list[str] = []
+    stamp_issues: list[str] = list(stamp_issues_live)
     metrics: list[RunMetrics] = []
     scan_dirs: list[Path] = []
     if manifest_dirs:
         scan_dirs = list(manifest_dirs.values())
-    elif runs_root and runs_root.is_dir():
-        scan_dirs = sorted(p for p in runs_root.iterdir() if p.is_dir())
-    elif runs_dir.is_dir():
-        scan_dirs = sorted(p for p in runs_dir.iterdir() if p.is_dir())
+    else:
+        raise SystemExit(
+            "error: phase1_manifest.json missing run directories; "
+            "refusing to scan leftover smoke/reproducer outputs"
+        )
     for d in scan_dirs:
         stamp_issues.extend(verify_run_stamp(d, suite))
         m = analyze_run(d, suite=suite)
@@ -737,6 +808,28 @@ def main() -> int:
         "Metrics are from MQSim batch CSVs (`kv_batches.csv`) and per-request READ "
         "latencies. EC regime adds Monte Carlo k-of-(k+1) synthesis (k=10, 2000 reps, "
         "i.i.d. shard-0 READ distribution).",
+        "",
+        "## Batch latency definition",
+        "",
+        "A KV batch is the set of sidecar-tagged shard operations that share one "
+        "Mooncake request id (`batchId != 0`). Writes and TRIMs are emitted with "
+        "`batchId = 0` and are not batch members. For a completed batch "
+        "(`complete == 1`):",
+        "",
+        "- **start** = `first_arrival_ns` = minimum host `Arrival_time` of any "
+        "request in that batch",
+        "- **end** = `last_completion_ns` = host completion time of the last "
+        "request of that batch",
+        "- **batch_latency_ns** = end − start",
+        "",
+        "Batch p99 / p99.9 are percentiles of those completed-batch latencies. "
+        "The harness guard `batch p99 < 5 s` uses this definition and is applied "
+        "only after the definition above.",
+        "",
+        "Read bandwidth guard: achieved/offered read BW ≥ 0.95. Achieved BW is "
+        "`sum(READ bytes) / (max READ completion − min READ arrival)` from the "
+        "request CSV. Offered BW is shard-read bytes from `batch_meta.csv` over "
+        "the first-to-last batch arrival span.",
         "",
         "## Verification checklist",
         "",
@@ -789,9 +882,11 @@ def main() -> int:
         lines.append("## Run stamps (per row)")
         lines.append("")
         lines.append(
-            "| Tag | commit | run_tag | max_req | gen/svc | N_batches | chip busy % | BW achieved/offered |"
+            "| Tag | commit | stamp | run_tag | max_req | gen/svc | N_batches | "
+            "batch p99 | batch p99.9 | EC k-of-(k+1) p99 | Read BW | achieved/offered | "
+            "WAF | GC programs | Deferred_Trim enq/applied | suspends | chip busy % |"
         )
-        lines.append("|---|---|---|---|---:|---:|---:|---:|")
+        lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for m in sorted(metrics, key=lambda x: (x.regime, ABLATION_ORDER.index(x.ablation) if x.ablation in ABLATION_ORDER else 99)):
             gs = (
                 f"{m.flow_generated}/{m.flow_serviced}"
@@ -800,9 +895,25 @@ def main() -> int:
             )
             busy = f"{m.chip_busy_pct:.1f}" if m.chip_busy_pct is not None else "—"
             ratio = f"{m.bw_achieved_ratio:.3f}" if m.bw_achieved_ratio is not None else "—"
+            stamp_h = ""
+            run_d = manifest_dirs.get(m.tag)
+            if run_d:
+                stamp_h = str(read_run_stamp(run_d).get("trace_stamp_hash", ""))
+            kv = m.kv_counters or {}
+            waf_s = f"{m.waf:.3f}" if m.waf is not None else "—"
+            bw_s = f"{m.effective_read_mbps:.1f}" if m.effective_read_mbps else "—"
+            ec_s = fmt_ns(m.ec_p99_ns) if m.ec_p99_ns is not None else "—"
+            gc_s = str(m.gc_copyback_pages) if m.gc_copyback_pages is not None else "—"
+            trim_s = (
+                f"{kv.get('KV_Deferred_Trim_Enqueued', 0)}/"
+                f"{kv.get('KV_Deferred_Trim_Applied', 0)}"
+            )
+            sus_s = str(kv.get("KV_Straggler_Suspend_Issued", 0))
             lines.append(
-                f"| {m.tag} | {m.stamp_commit[:12]} | {m.stamp_run_tag} | {m.stamp_max_requests} | "
-                f"{gs} | {m.batch_n} | {busy} | {ratio} |"
+                f"| {m.tag} | {m.stamp_commit[:12]} | {stamp_h} | {m.stamp_run_tag} | "
+                f"{m.stamp_max_requests} | {gs} | {m.batch_n} | {fmt_ns(m.batch_p99_ns)} | "
+                f"{fmt_ns(m.batch_p999_ns)} | {ec_s} | {bw_s} | {ratio} | {waf_s} | {gc_s} | "
+                f"{trim_s} | {sus_s} | {busy} |"
             )
         lines.append("")
 
@@ -927,6 +1038,125 @@ def main() -> int:
                             f"latency={slow[0] / 1e6:.2f} ms (see kv_batches.csv)."
                         )
                         lines.append("")
+                        stage_path = run_d / "kv_stages.csv"
+                        req_path = next(iter(run_d.glob("*.kv_requests.csv")), None)
+                        if stage_path.is_file() and req_path is not None:
+                            lines.append("### ne_I1 worst-batch stage breakdown")
+                            lines.append("")
+                            lines.append(
+                                "Batch latency is last completion minus first arrival. "
+                                "Per-request stages: queueing = enqueue−arrival; "
+                                "staging/deferred SWA = staging_done−ftl_arrive on SWA writes "
+                                "(0 for reads); pre_nand = nand_issue−ftl_arrive "
+                                "(mapping, TSU wait, die occupancy); "
+                                "suspend/resume = PHY suspend command time charged to the request; "
+                                "GC stall = time parked on a GC LPA barrier; "
+                                "NAND = nand_complete−nand_issue; "
+                                "post_nand = completion−nand_complete."
+                            )
+                            lines.append("")
+                            # Stage CSV arrival_ns is NVMe statInitiationTime, which is
+                            # not the host-flow Arrival_time in kv_requests.csv. Match
+                            # on (batch, op, lba, sectors) in completion order.
+                            stages: dict[tuple[str, str, str, str], list[dict]] = {}
+                            with stage_path.open() as sf:
+                                for srow in csv.DictReader(sf):
+                                    key = (
+                                        srow.get("batch_id") or "",
+                                        srow.get("op") or "",
+                                        srow.get("lba") or "",
+                                        srow.get("sectors") or "",
+                                    )
+                                    stages.setdefault(key, []).append(srow)
+                            worst_ids = []
+                            with bf[0].open() as f2:
+                                ranked = []
+                                for row in csv.DictReader(f2):
+                                    if row.get("complete") != "1":
+                                        continue
+                                    try:
+                                        ranked.append((int(row["batch_latency_ns"]), row["batch_id"]))
+                                    except (KeyError, ValueError):
+                                        continue
+                                ranked.sort(reverse=True)
+                                worst_ids = [bid for _, bid in ranked[:5]]
+
+                            def ms_delta(a, b):
+                                try:
+                                    return (int(b) - int(a)) / 1e6
+                                except (TypeError, ValueError):
+                                    return float("nan")
+
+                            def stage_ms(st, key):
+                                try:
+                                    return int(st.get(key) or 0) / 1e6
+                                except (TypeError, ValueError):
+                                    return float("nan")
+
+                            per_batch: dict[str, list[dict]] = {bid: [] for bid in worst_ids}
+                            with req_path.open() as rf:
+                                for row in csv.DictReader(rf):
+                                    bid = row.get("batch_id")
+                                    if bid not in per_batch:
+                                        continue
+                                    key = (
+                                        bid or "",
+                                        row.get("op") or "",
+                                        row.get("lba") or "",
+                                        row.get("sectors") or "",
+                                    )
+                                    bucket = stages.get(key) or []
+                                    st = bucket.pop(0) if bucket else {}
+                                    rec = {
+                                        "seq": row.get("seq"),
+                                        "op": row.get("op"),
+                                        "size": row.get("size_class"),
+                                        "e2e": int(row["end_to_end_ns"]) / 1e6,
+                                        "queue": ms_delta(row.get("arrival_ns"), row.get("enqueue_ns")),
+                                        "staging": (
+                                            ms_delta(st.get("ftl_arrive_ns"), st.get("staging_done_ns"))
+                                            if row.get("size_class") == "SWA" and row.get("op") == "WRITE"
+                                            else 0.0
+                                        ),
+                                        "pre": ms_delta(st.get("ftl_arrive_ns"), st.get("nand_issue_ns")),
+                                        "nand": ms_delta(st.get("nand_issue_ns"), st.get("nand_complete_ns")),
+                                        "post": ms_delta(st.get("nand_complete_ns"), row.get("completion_ns")),
+                                        "gc": stage_ms(st, "gc_wait_ns"),
+                                        "suspend": stage_ms(st, "suspend_ns"),
+                                    }
+                                    per_batch[bid].append(rec)
+
+                            lines.append(
+                                "| batch | n | max e2e ms | max queue ms | max staging/SWA ms | "
+                                "max pre_nand ms | max suspend ms | max GC stall ms | max NAND ms |"
+                            )
+                            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+                            for bid in worst_ids:
+                                recs = per_batch.get(bid) or []
+                                def mx(key):
+                                    vals = [r[key] for r in recs if r[key] == r[key]]
+                                    return max(vals) if vals else float("nan")
+                                lines.append(
+                                    f"| {bid} | {len(recs)} | {mx('e2e'):.2f} | {mx('queue'):.3f} | "
+                                    f"{mx('staging'):.2f} | {mx('pre'):.2f} | {mx('suspend'):.3f} | "
+                                    f"{mx('gc'):.3f} | {mx('nand'):.3f} |"
+                                )
+                            lines.append("")
+                            lines.append(
+                                "| batch | seq | op | size | e2e ms | queue ms | staging/SWA ms | "
+                                "pre_nand ms | suspend ms | GC stall ms | NAND ms | post_nand ms |"
+                            )
+                            lines.append("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+                            for bid in worst_ids:
+                                recs = sorted(per_batch.get(bid) or [], key=lambda r: r["e2e"], reverse=True)[:8]
+                                for rec in recs:
+                                    lines.append(
+                                        f"| {bid} | {rec['seq']} | {rec['op']} | {rec['size']} | "
+                                        f"{rec['e2e']:.2f} | {rec['queue']:.3f} | {rec['staging']:.2f} | "
+                                        f"{rec['pre']:.2f} | {rec['suspend']:.3f} | {rec['gc']:.3f} | "
+                                        f"{rec['nand']:.3f} | {rec['post']:.3f} |"
+                                    )
+                            lines.append("")
 
     if not metrics:
         lines.append("_No runs found under `generated/runs/` — execute `run_phase1.py` first._")

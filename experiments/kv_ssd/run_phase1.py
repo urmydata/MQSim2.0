@@ -29,6 +29,7 @@ LEGACY_RUNS = PKG_ROOT / "generated" / "runs"
 
 TRACE_GEOMETRY_VERSION = "p1-256plane-v1"
 TIME_SCALE = {"non_ec": 0.12, "ec": 0.65}
+RELAY_COUNT = 2
 
 INITIAL_OCCUPANCY_BY_REGIME = {"ne": "90", "ec": "90"}
 MIN_MAPPED_FRAC_PCT = 90.0
@@ -84,7 +85,51 @@ def git_commit_sha() -> str:
 
 
 def input_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def count_lines(path: Path) -> int:
+    with path.open() as f:
+        return sum(1 for _ in f)
+
+
+def sidecar_read_batch_count(path: Path) -> int:
+    ids: set[int] = set()
+    with path.open() as f:
+        for line in f:
+            cols = line.split()
+            if len(cols) < 1:
+                continue
+            try:
+                bid = int(cols[0])
+            except ValueError:
+                continue
+            if bid != 0:
+                ids.add(bid)
+    return len(ids)
+
+
+def trace_file_identity(generated: Path) -> dict:
+    out: dict = {}
+    for mode in ("non_ec", "ec"):
+        d = generated / f"p1_{mode}"
+        trace = d / "kv.trace"
+        sidecar = d / "kv.trace.sidecar"
+        if not trace.is_file() or not sidecar.is_file():
+            raise FileNotFoundError(f"missing trace or sidecar under {d}")
+        lines = count_lines(trace)
+        out[mode] = {
+            "trace_sha256": input_sha256(trace),
+            "sidecar_sha256": input_sha256(sidecar),
+            "trace_lines": lines,
+            "expected_ops": lines * RELAY_COUNT,
+            "expected_read_batches": sidecar_read_batch_count(sidecar) * RELAY_COUNT,
+        }
+    return out
 
 
 def trace_engine_stamp_payload(
@@ -94,15 +139,21 @@ def trace_engine_stamp_payload(
     watermark_frac: float,
     trim_on: bool,
     time_scale: dict[str, float] | None = None,
+    generated: Path | None = None,
 ) -> dict:
-    return {
+    payload = {
         "input_sha256": input_sha256(input_path),
         "max_requests": max_requests,
+        "slice": f"toolagent[:{max_requests}]",
         "watermark_frac": watermark_frac,
         "trim_on": trim_on,
         "time_scale": time_scale if time_scale is not None else TIME_SCALE,
         "geometry_version": TRACE_GEOMETRY_VERSION,
+        "relay_count": RELAY_COUNT,
     }
+    if generated is not None:
+        payload["traces"] = trace_file_identity(generated)
+    return payload
 
 
 def trace_stamp_hash(payload: dict) -> str:
@@ -111,12 +162,19 @@ def trace_stamp_hash(payload: dict) -> str:
 
 
 def classify_run_tag(*, max_requests: int, reproducer: bool, explicit: str | None) -> str:
-    if explicit:
-        return explicit
     if reproducer:
+        if explicit and explicit != "reproducer":
+            raise SystemExit("error: reproducer env requires run_tag=reproducer")
         return "reproducer"
     if max_requests < RELEASE_MAX_REQUESTS:
-        return "smoke"
+        if explicit == "release":
+            raise SystemExit(
+                "error: refuse run_tag=release for a non-release slice "
+                f"(max_requests={max_requests} < {RELEASE_MAX_REQUESTS})"
+            )
+        return explicit or "smoke"
+    if explicit and explicit != "release":
+        return explicit
     return "release"
 
 
@@ -194,13 +252,13 @@ def ensure_traces(
         trim_on=trim_on,
         time_scale=scales,
     )
-    desired = json.dumps(payload, sort_keys=True) + "\n"
-    if not stamp.is_file() or stamp.read_text() != desired:
+    desired_engine = json.dumps(payload, sort_keys=True) + "\n"
+    if not stamp.is_file() or stamp.read_text() != desired_engine:
         for mode in ("non_ec", "ec"):
             d = generated / f"p1_{mode}"
             if d.is_dir():
                 shutil.rmtree(d)
-        stamp.write_text(desired)
+        stamp.write_text(desired_engine)
     for mode in ("non_ec", "ec"):
         out = generated / f"p1_{mode}"
         trace = out / "kv.trace"
@@ -215,7 +273,14 @@ def ensure_traces(
             watermark_frac=watermark_frac,
             time_scale=scales[mode],
         )
-    return payload
+    return trace_engine_stamp_payload(
+        input_path,
+        max_requests=max_requests,
+        watermark_frac=watermark_frac,
+        trim_on=trim_on,
+        time_scale=scales,
+        generated=generated,
+    )
 
 
 def parse_flow_counts(stdout: str) -> dict[str, int | None]:
@@ -300,6 +365,7 @@ def run_one(
     mqsim = Path(mqsim).resolve()
     run_env = os.environ.copy()
     run_env["MQSIM_PHASE1_RESULTS_MD"] = str(PKG_ROOT / "PHASE1_RESULTS.md")
+    run_env["MQSIM_KV_STAGE_LOG"] = str((run_dir / "kv_stages.csv").resolve())
     proc = subprocess.run(
         [str(mqsim), "-i", "ssdconfig.xml", "-w", "workload.xml"],
         cwd=run_dir,
@@ -357,6 +423,12 @@ def main() -> int:
     )
     ap.add_argument("--time-scale-ne", type=float, default=None)
     ap.add_argument("--time-scale-ec", type=float, default=None)
+    ap.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="Run this many MQSim configs concurrently (each writes its own run dir)",
+    )
     args = ap.parse_args()
 
     generated = args.generated.resolve()
@@ -397,7 +469,12 @@ def main() -> int:
     suite_root = runs_suite_root(
         generated, commit=commit, run_tag=run_tag, stamp_hash=stamp_hash
     )
-    if run_tag == "release" and suite_root.exists():
+    if args.only:
+        # Never wipe the rest of a suite for a single-config rerun.
+        only_dir = suite_root / args.only
+        if only_dir.exists():
+            shutil.rmtree(only_dir)
+    elif run_tag == "release" and suite_root.exists():
         shutil.rmtree(suite_root)
     suite_root.mkdir(parents=True, exist_ok=True)
     register_run_root(suite_root, commit=commit, run_tag=run_tag, stamp_hash=stamp_hash)
@@ -414,12 +491,18 @@ def main() -> int:
     }
     (suite_root / "suite_stamp.json").write_text(json.dumps(suite_meta, indent=2) + "\n")
 
-    manifest_runs: list[dict] = []
+    jobs: list[tuple[str, str, Ablation]] = []
     for regime_key in REGIMES:
         for ab in ABLATIONS:
             tag = f"{regime_key}_{ab.name}"
             if args.only and args.only != tag:
                 continue
+            jobs.append((tag, regime_key, ab))
+
+    manifest_runs: list[dict] = []
+    workers = max(1, args.jobs)
+    if workers == 1 or len(jobs) <= 1:
+        for tag, regime_key, ab in jobs:
             print(f"=== {tag} ===", flush=True)
             manifest_runs.append(
                 run_one(
@@ -433,13 +516,65 @@ def main() -> int:
                     cmd_suspension=args.cmd_suspension,
                 )
             )
+    else:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
+        print(f"Running {len(jobs)} configs with --jobs {workers}", flush=True)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {}
+            for tag, regime_key, ab in jobs:
+                print(f"=== submit {tag} ===", flush=True)
+                futs[
+                    pool.submit(
+                        run_one,
+                        args.mqsim,
+                        regime_key,
+                        ab,
+                        suite_root=suite_root,
+                        suite_meta=suite_meta,
+                        dry_run=args.dry_run,
+                        timeout=args.timeout,
+                        cmd_suspension=args.cmd_suspension,
+                    )
+                ] = tag
+            by_tag: dict[str, dict] = {}
+            for fut in as_completed(futs):
+                tag = futs[fut]
+                meta = fut.result()
+                by_tag[tag] = meta
+                print(
+                    f"=== done {tag} status={meta.get('status')} "
+                    f"svc={meta.get('serviced')} wall={meta.get('wall_seconds')} ===",
+                    flush=True,
+                )
+            manifest_runs = [by_tag[tag] for tag, _, _ in jobs]
+
+    manifest_path = generated / "phase1_manifest.json"
+    if args.only and manifest_path.is_file():
+        try:
+            prev = json.loads(manifest_path.read_text())
+        except json.JSONDecodeError:
+            prev = {}
+        prev_suite = prev.get("suite") if isinstance(prev, dict) else None
+        same_suite = (
+            isinstance(prev_suite, dict)
+            and prev_suite.get("git_commit") == commit
+            and prev_suite.get("run_tag") == run_tag
+            and prev_suite.get("trace_stamp_hash") == stamp_hash
+            and prev.get("runs_root") == str(suite_root)
+        )
+        if same_suite:
+            kept = [
+                row
+                for row in prev.get("runs", [])
+                if f"{row.get('regime', '')}_{row.get('ablation', '')}" != args.only
+            ]
+            manifest_runs = kept + manifest_runs
     manifest = {
         "suite": suite_meta,
         "runs_root": str(suite_root),
         "runs": manifest_runs,
     }
-    manifest_path = generated / "phase1_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Wrote {manifest_path} ({len(manifest_runs)} configs) -> {suite_root}")
     failed = [m for m in manifest_runs if m.get("status") == "failed"]

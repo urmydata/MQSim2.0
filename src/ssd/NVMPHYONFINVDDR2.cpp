@@ -214,6 +214,22 @@ namespace SSD_Components {
 				"contract requires a non-empty transaction list; an empty one means the caller's "
 				"command state was lost or overwritten before it reached the PHY.")
 		}
+		for (NVMTransactionFlash* tr : transaction_list) {
+			if (tr == nullptr) {
+				continue;
+			}
+			if (tr->kvNandIssueNs == 0) {
+				tr->kvNandIssueNs = Simulator->Time();
+			}
+			/* Writes may already have completed at the host, leaving
+			 * userIORequest dangling. Reads stay live until NAND completion. */
+			if (tr->type == Transaction_Type::READ
+				&& tr->userIORequest != nullptr
+				&& static_cast<NVMTransactionFlashRD*>(tr)->RelatedWrite == nullptr
+				&& tr->userIORequest->kvNandIssueNs == 0) {
+				tr->userIORequest->kvNandIssueNs = Simulator->Time();
+			}
+		}
 		ONFIChannelBase* target_channel = channels[transaction_list.front()->address.ChannelID];
 
 		/* M1.3.  SCA channels dispatch through their own path -- a genuinely
@@ -253,6 +269,17 @@ namespace SSD_Components {
 				targetChip->Suspend(transaction_list.front()->address.DieID);
 				dieBKE->PrepareSuspend();
 				chipBKE->PrepareSuspend();
+				for (NVMTransactionFlash* tr : transaction_list) {
+					if (tr == nullptr) {
+						continue;
+					}
+					tr->kvSuspendNs += suspendTime;
+					if (tr->type == Transaction_Type::READ
+						&& tr->userIORequest != nullptr
+						&& static_cast<NVMTransactionFlashRD*>(tr)->RelatedWrite == nullptr) {
+						tr->userIORequest->kvSuspendNs += suspendTime;
+					}
+				}
 			} else {
 				// Not a suspension request at all: a command was issued to a die
 				// that is already executing one.  The old message here said "Read
@@ -1027,6 +1054,17 @@ namespace SSD_Components {
 				targetChip->Suspend(transaction_list.front()->address.DieID);
 				dieBKE->PrepareSuspend();
 				chipBKE->PrepareSuspend();
+				for (NVMTransactionFlash* tr : transaction_list) {
+					if (tr == nullptr) {
+						continue;
+					}
+					tr->kvSuspendNs += suspendTime;
+					if (tr->type == Transaction_Type::READ
+						&& tr->userIORequest != nullptr
+						&& static_cast<NVMTransactionFlashRD*>(tr)->RelatedWrite == nullptr) {
+						tr->userIORequest->kvSuspendNs += suspendTime;
+					}
+				}
 			} else {
 				PRINT_ERROR("Channel " << transaction_list.front()->address.ChannelID
 					<< ", chip " << transaction_list.front()->address.ChipID

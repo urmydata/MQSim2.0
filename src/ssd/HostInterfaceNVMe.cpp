@@ -1,6 +1,9 @@
 #include <stdexcept>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
 #include "../sim/Engine.h"
 #include "HostInterfaceNVMe.h"
 #include "../communication/CommunicationDefinitions.h"
@@ -163,8 +166,53 @@ inline void InputStreamManagerNVMe::HandleArrivedWriteData(UserRequest *request)
 	host_interface->broadcastUserRequestArrivalSignal(request);
 }
 
+namespace {
+void logKvStageRow(const UserRequest* request)
+{
+	const char* path = std::getenv("MQSIM_KV_STAGE_LOG");
+	if (path == nullptr || path[0] == '\0' || request == nullptr) {
+		return;
+	}
+	static std::mutex mu;
+	static std::ofstream out;
+	static bool opened = false;
+	std::lock_guard<std::mutex> lock(mu);
+	if (!opened) {
+		out.open(path, std::ios::out | std::ios::trunc);
+		if (out.is_open()) {
+			out << "request_id,batch_id,op,size_class,lba,sectors,arrival_ns,ftl_arrive_ns,staging_done_ns,"
+				"nand_issue_ns,nand_complete_ns,gc_wait_ns,suspend_ns,serviced_ns\n";
+		}
+		opened = true;
+	}
+	if (!out.is_open()) {
+		return;
+	}
+	const char* op = "WRITE";
+	if (request->type == UserRequestType::READ) {
+		op = "READ";
+	} else if (request->type == UserRequestType::TRIM) {
+		op = "TRIM";
+	}
+	const char* sc = "OTHER";
+	switch (request->kvSizeClass) {
+	case KvSizeClass::CSA: sc = "CSA"; break;
+	case KvSizeClass::SWA: sc = "SWA"; break;
+	default: break;
+	}
+	out << request->ID << "," << request->kvBatchId << "," << op << "," << sc << ","
+		<< request->Start_LBA << "," << request->sizeInSectors << ","
+		<< request->statInitiationTime << ","
+		<< request->kvFtlArriveNs << "," << request->kvStagingDoneNs << ","
+		<< request->kvNandIssueNs << "," << request->kvNandCompleteNs << ","
+		<< request->kvGcWaitNs << "," << request->kvSuspendNs << ","
+		<< Simulator->Time() << "\n";
+}
+} // namespace
+
 inline void InputStreamManagerNVMe::HandleServicedRequest(UserRequest *request)
 {
+	logKvStageRow(request);
 	stream_id_type stream_id = request->streamId;
 	InputStreamNVMe *stream = (InputStreamNVMe *)input_streams[stream_id];
 	unsigned int in_flight_before_completion = stream->InProgressRequests;

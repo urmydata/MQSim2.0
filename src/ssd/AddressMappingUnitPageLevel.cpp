@@ -2945,14 +2945,19 @@ namespace SSD_Components
 		 *
 		 * Two cases return without doing anything, both of them normal rather than errors:
 		 *   - the LPA is locked because GC is moving it.  Invalidating underneath a page
-		 *     movement in flight would strand the move.  The deallocate is dropped rather
-		 *     than deferred, which is a real limitation and is recorded in the stage artifact.
+		 *     movement in flight would strand the move.  With Enable_Deferred_TRIM the
+		 *     deallocate is queued and applied from RemoveBarrierForAccessingLpa; otherwise
+		 *     it is dropped and counted as KV_Trim_GcLock_Dropped.
 		 *   - the LPA was never mapped.  Deallocating unwritten space is legal and idempotent,
 		 *     so it is a silent no-op, not a diagnostic. */
+		device_stats_.KV_Trim_Invalidate_Calls++;
 		if (isLpaLockedForGc(stream_id, lpa)) {
+			device_stats_.KV_Trim_GcLock_Hits++;
 			if (DeviceParameterSet::Enable_Deferred_TRIM) {
 				deferred_trim_lpas_[{stream_id, lpa}] = Simulator->Time();
 				device_stats_.KV_Deferred_Trim_Enqueued++;
+			} else {
+				device_stats_.KV_Trim_GcLock_Dropped++;
 			}
 			return;
 		}
@@ -3114,6 +3119,13 @@ namespace SSD_Components
 		if (released.size() > 0) {
 			_ftl->TSU->PrepareForTransactionSubmit();
 			for (NVMTransactionFlash* tr : released) {
+				if (tr->type == Transaction_Type::READ
+					&& tr->userIORequest != nullptr
+					&& static_cast<NVMTransactionFlashRD*>(tr)->RelatedWrite == nullptr
+					&& tr->kvBarrierParkNs > 0
+					&& Simulator->Time() >= tr->kvBarrierParkNs) {
+					tr->userIORequest->kvGcWaitNs += Simulator->Time() - tr->kvBarrierParkNs;
+				}
 				queryCmt(tr);
 				if (tr->physicalAddressDetermined) {
 					_ftl->TSU->SubmitTransaction(tr);
@@ -3209,6 +3221,7 @@ namespace SSD_Components
 	inline void AddressMappingUnitPageLevel::manageUserTransactionFacingBarrier(NVMTransactionFlash* transaction)
 	{
 		std::pair<LPA_type, NVMTransactionFlash*> entry(transaction->LPA, transaction);
+		transaction->kvBarrierParkNs = Simulator->Time();
 		if (transaction->type == Transaction_Type::READ) {
 			domains[transaction->Stream_id]->Read_transactions_behind_LPA_barrier.insert(entry);
 		} else {

@@ -1,5 +1,6 @@
 #include "DataCacheManagerBase.h"
 #include "DeviceParameterSet.h"
+#include "../sim/Engine.h"
 #include "FTL.h"
 #include "TSUBase.h"
 #include "NVMTransactionFlash.h"
@@ -126,6 +127,9 @@ namespace SSD_Components
 		 * A deallocate touches no flash: each LPA's mapping entry is cleared and its physical
 		 * page marked invalid, and the request retires immediately. GC then reclaims those pages
 		 * without copying them. */
+		if (user_request->kvFtlArriveNs == 0) {
+			user_request->kvFtlArriveNs = Simulator->Time();
+		}
 		if (DeviceParameterSet::Enable_Batch_Straggler_TSU) {
 			self->NotifyKvUserRequestArrived(user_request);
 		}

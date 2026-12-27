@@ -53,6 +53,12 @@ namespace SSD_Components
 		unsigned int jbofOutstandingChildren = 0;
 		uint64_t kvBatchId = 0;
 		KvSizeClass kvSizeClass = KvSizeClass::OTHER;
+		sim_time_type kvFtlArriveNs = 0;
+		sim_time_type kvStagingDoneNs = 0;
+		sim_time_type kvNandIssueNs = 0;
+		sim_time_type kvNandCompleteNs = 0;
+		sim_time_type kvGcWaitNs = 0;
+		sim_time_type kvSuspendNs = 0;
 	private:
 		static unsigned int lastId_;
 	};

@@ -229,9 +229,26 @@ namespace SSD_Components
 		indexQueue(sourceQueue1);
 		indexQueue(sourceQueue2);
 
-		flash_die_ID_type startDie = (sourceQueue1 != nullptr && sourceQueue1->size() > 0)
-			? sourceQueue1->front()->address.DieID
-			: sourceQueue2->front()->address.DieID;
+		flash_die_ID_type startDie = 0;
+		bool haveReadyStartDie = false;
+		auto considerReadyStart = [&](Flash_Transaction_Queue* q) {
+			if (q == nullptr || haveReadyStartDie) {
+				return;
+			}
+			for (NVMTransactionFlash* tr : *q) {
+				if (!transactionIsReady(tr)) {
+					continue;
+				}
+				startDie = tr->address.DieID;
+				haveReadyStartDie = true;
+				return;
+			}
+		};
+		considerReadyStart(sourceQueue1);
+		considerReadyStart(sourceQueue2);
+		if (!haveReadyStartDie) {
+			return false;
+		}
 
 		if (transactionType == Transaction_Type::READ && batch_straggler_enabled_) {
 			const std::optional<flash_die_ID_type> promotedFirst = PromoteStragglerPagesAcrossChip(

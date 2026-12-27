@@ -1476,6 +1476,9 @@ namespace SSD_Components
 		kv_attr("KV_Deferred_Trim_Enqueued", device_stats_.KV_Deferred_Trim_Enqueued);
 		kv_attr("KV_Deferred_Trim_Applied", device_stats_.KV_Deferred_Trim_Applied);
 		kv_attr("KV_Deferred_Trim_Superseded", device_stats_.KV_Deferred_Trim_Superseded);
+		kv_attr("KV_Trim_Invalidate_Calls", device_stats_.KV_Trim_Invalidate_Calls);
+		kv_attr("KV_Trim_GcLock_Hits", device_stats_.KV_Trim_GcLock_Hits);
+		kv_attr("KV_Trim_GcLock_Dropped", device_stats_.KV_Trim_GcLock_Dropped);
 		kv_attr("KV_Straggler_Page_Promotions", device_stats_.KV_Straggler_Page_Promotions);
 		kv_attr("KV_Straggler_Suspend_Issued", device_stats_.KV_Straggler_Suspend_Issued);
 		kv_attr("KV_Straggler_Suspend_Capped", device_stats_.KV_Straggler_Suspend_Capped);
