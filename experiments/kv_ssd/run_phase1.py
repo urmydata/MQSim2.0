@@ -135,6 +135,7 @@ def run_one(
     generated: Path,
     dry_run: bool,
     timeout: int,
+    cmd_suspension: str | None = None,
 ) -> dict:
     mode, ssd_tpl_name = REGIMES[regime_key]
     trace_dir = generated / f"p1_{mode}"
@@ -169,6 +170,12 @@ def run_one(
             "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_BY_REGIME[regime_key],
         },
     )
+    if cmd_suspension is not None:
+        ssd_xml = re.sub(
+            r"<CMD_Suspension_Support>[A-Z_]*</CMD_Suspension_Support>",
+            f"<CMD_Suspension_Support>{cmd_suspension}</CMD_Suspension_Support>",
+            ssd_xml,
+        )
     (run_dir / "ssdconfig.xml").write_text(ssd_xml)
     (run_dir / "workload.xml").write_text(wl_xml)
 
@@ -229,6 +236,12 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--only", help="Run one config: e.g. ne_B0 or ec_full")
     ap.add_argument("--timeout", type=int, default=7200)
+    ap.add_argument(
+        "--cmd-suspension",
+        choices=("PROGRAM_ERASE", "ERASE", "NONE", "PROGRAM"),
+        default=None,
+        help="Override <CMD_Suspension_Support> in generated ssdconfig.xml",
+    )
     args = ap.parse_args()
 
     generated = args.generated.resolve()
@@ -261,6 +274,7 @@ def main() -> int:
                     generated=generated,
                     dry_run=args.dry_run,
                     timeout=args.timeout,
+                    cmd_suspension=args.cmd_suspension,
                 )
             )
 

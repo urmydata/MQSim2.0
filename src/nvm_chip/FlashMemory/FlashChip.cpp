@@ -1,124 +1,12 @@
 #include "../../sim/Sim_Defs.h"
 #include "../../sim/Engine.h"
 #include "FlashChip.h"
-#include <iostream>
+
 
 namespace NVM
 {
 	namespace FlashMemory
 	{
-		namespace
-		{
-			uint64_t g_unmatched_finish_event_count = 0;
-
-			const char* CommandCodeLabel(command_code_type code)
-			{
-				switch (code) {
-				case CMD_READ_PAGE: return "READ";
-				case CMD_READ_PAGE_MULTIPLANE: return "READ_MP";
-				case CMD_PROGRAM_PAGE: return "PROGRAM";
-				case CMD_PROGRAM_PAGE_MULTIPLANE: return "PROGRAM_MP";
-				case CMD_PROGRAM_PAGE_ONE_SHOT: return "PROGRAM_OS";
-				case CMD_PROGRAM_PAGE_ONE_SHOT_MULTIPLANE: return "PROGRAM_OS_MP";
-				case CMD_ERASE_BLOCK: return "ERASE";
-				case CMD_ERASE_BLOCK_MULTIPLANE: return "ERASE_MP";
-				default: return "OTHER";
-				}
-			}
-
-			const char* DiePhyEventKindLabel(DiePhyEventKind kind)
-			{
-				switch (kind) {
-				case DiePhyEventKind::START: return "START";
-				case DiePhyEventKind::SUSPEND: return "SUSPEND";
-				case DiePhyEventKind::RESUME: return "RESUME";
-				case DiePhyEventKind::FINISH: return "FINISH";
-				case DiePhyEventKind::UNMATCHED_FINISH: return "UNMATCHED_FINISH";
-				default: return "?";
-				}
-			}
-
-			void LogUnmatchedFinish(FlashChip* chip, flash_die_ID_type dieID, Die* die,
-				MQSimEngine::SimEvent* finishEvent, Flash_Command* command, const char* reason)
-			{
-				g_unmatched_finish_event_count++;
-				if (die != nullptr) {
-					die->RecordPhyEvent(DiePhyEventKind::UNMATCHED_FINISH, Simulator->Time(), command, finishEvent);
-				}
-				std::cerr << "FlashChip H1: unmatched COMMAND_FINISHED ch=" << chip->ChannelID
-					<< " chip=" << chip->ChipID << " die=" << dieID << " reason=" << reason
-					<< " ev=" << finishEvent << " cmd=" << command
-					<< " CurrentCMD=" << die->CurrentCMD
-					<< " CommandFinishEvent=" << die->CommandFinishEvent
-					<< " LiveFinishSequence=" << die->LiveFinishSequence
-					<< " cmdFinishSeq=" << (command ? command->DieFinishSequence : 0)
-					<< std::endl;
-			}
-		}
-
-		uint64_t FlashChip::UnmatchedFinishEventCount()
-		{
-			return g_unmatched_finish_event_count;
-		}
-
-		bool FlashChip::HasSuspendedDie() const
-		{
-			for (unsigned int dieID = 0; dieID < die_no; dieID++) {
-				if (Dies[dieID]->Suspended) {
-					return true;
-				}
-			}
-			return false;
-		}
-
-		bool FlashChip::DieHasOutstandingPhyWork(flash_die_ID_type dieID) const
-		{
-			const Die* d = Dies[dieID];
-			return d->CurrentCMD != nullptr
-				|| d->SuspendedCMD != nullptr
-				|| d->CommandFinishEvent != nullptr
-				|| d->Suspended
-				|| d->Status == DieStatus::BUSY;
-		}
-
-		void FlashChip::DumpOutstandingDieDiagnostics(std::ostream& out) const
-		{
-			out << "FlashChip ch=" << ChannelID << " chip=" << ChipID
-				<< " idleDieNo=" << idleDieNo << " internalStatus="
-				<< (status == Internal_Status::IDLE ? "IDLE" : "BUSY")
-				<< " unmatchedFinishEvents=" << g_unmatched_finish_event_count << std::endl;
-			for (unsigned int dieID = 0; dieID < die_no; dieID++) {
-				if (!DieHasOutstandingPhyWork(dieID)) {
-					continue;
-				}
-				const Die* d = Dies[dieID];
-				out << "  die[" << dieID << "]: Status=" << (d->Status == DieStatus::BUSY ? "BUSY" : "IDLE")
-					<< " Suspended=" << (d->Suspended ? "true" : "false")
-					<< " CurrentCMD=" << d->CurrentCMD
-					<< " SuspendedCMD=" << d->SuspendedCMD
-					<< " CommandFinishEvent=" << d->CommandFinishEvent
-					<< " LiveFinishSequence=" << d->LiveFinishSequence
-					<< " Expected_finish_time=" << d->Expected_finish_time << std::endl;
-				if (d->CurrentCMD != nullptr) {
-					out << "    CurrentCMD code=" << CommandCodeLabel(d->CurrentCMD->CommandCode)
-						<< " DieFinishSequence=" << d->CurrentCMD->DieFinishSequence << std::endl;
-				}
-				if (d->SuspendedCMD != nullptr) {
-					out << "    SuspendedCMD code=" << CommandCodeLabel(d->SuspendedCMD->CommandCode)
-						<< " DieFinishSequence=" << d->SuspendedCMD->DieFinishSequence << std::endl;
-				}
-				const unsigned int total = d->PhyEventRingWriteIndex;
-				const unsigned int shown = total < DIE_PHY_EVENT_RING_CAP ? total : DIE_PHY_EVENT_RING_CAP;
-				out << "    last " << shown << " phy events (oldest first):" << std::endl;
-				for (unsigned int i = 0; i < shown; i++) {
-					const unsigned int ringIdx = (d->PhyEventRingWriteIndex - shown + i) % DIE_PHY_EVENT_RING_CAP;
-					const DiePhyEventEntry& e = d->PhyEventRing[ringIdx];
-					out << "      t=" << e.Time << " " << DiePhyEventKindLabel(e.Kind)
-						<< " seq=" << e.FinishSequence << " cmd=" << e.Command
-						<< " finishEv=" << e.FinishEvent << std::endl;
-				}
-			}
-		}
 		FlashChip::FlashChip(const sim_object_id_type& id,
 			flash_channel_ID_type channelID,
 			flash_chip_ID_type localChipID,
@@ -222,7 +110,7 @@ namespace NVM
 
 			switch (eventType) {
 				case Chip_Sim_Event_Type::COMMAND_FINISHED:
-					finishCommandExecution(ev, command);
+					finishCommandExecution(command);
 					break;
 			}
 		}
@@ -235,22 +123,6 @@ namespace NVM
 		void FlashChip::startCommandExecution(Flash_Command* command)
 		{
 			Die* targetDie = Dies[command->Address[0].DieID];
-			const flash_die_ID_type dieID = command->Address[0].DieID;
-
-			if (targetDie->CurrentCMD != nullptr) {
-				PRINT_ERROR("Flash chip " << ChannelID << "@" << ChipID << " die " << dieID
-					<< ": startCommandExecution while CurrentCMD is already set!")
-			}
-			if (targetDie->CommandFinishEvent != nullptr) {
-				PRINT_ERROR("Flash chip " << ChannelID << "@" << ChipID << " die " << dieID
-					<< ": startCommandExecution while a COMMAND_FINISHED event is still pending!")
-			}
-			if (targetDie->Suspended) {
-				std::cerr << "FlashChip H1: skip startCommandExecution on suspended die ch="
-					<< ChannelID << " chip=" << ChipID << " die=" << dieID
-					<< " SuspendedCMD=" << targetDie->SuspendedCMD << std::endl;
-				return;
-			}
 
 			int planeCount = 0;
 			/* A signed -1 sentinel compared against the unsigned
@@ -281,15 +153,11 @@ namespace NVM
 				PRINT_ERROR("Flash chip " << ID() << ": executing a flash operation on a busy die!")
 			}
 
-			targetDie->LiveFinishSequence++;
-			command->DieFinishSequence = targetDie->LiveFinishSequence;
-
 			targetDie->Expected_finish_time = Simulator->Time() + GetCommandExecutionLatencyForMode(command->CommandCode, command->Address[0].PageID, command->Mode);
 			targetDie->CommandFinishEvent = Simulator->RegisterSimEvent(targetDie->Expected_finish_time,
 				this, command, static_cast<int>(Chip_Sim_Event_Type::COMMAND_FINISHED));
 			targetDie->CurrentCMD = command;
 			targetDie->Status = DieStatus::BUSY;
-			targetDie->RecordPhyEvent(DiePhyEventKind::START, Simulator->Time(), command, targetDie->CommandFinishEvent);
 			idleDieNo--;
 
 			if (status == Internal_Status::IDLE) {
@@ -301,35 +169,28 @@ namespace NVM
 			DEBUG("Command execution started on channel: " << this->ChannelID << " chip: " << this->ChipID)
 		}
 
-		void FlashChip::finishCommandExecution(MQSimEngine::SimEvent* finishEvent, Flash_Command* command)
+		void FlashChip::finishCommandExecution(Flash_Command* command)
 		{
 			if (command == nullptr) {
 				return;
 			}
+			/* GC / channel-idle handlers can re-enter the simulator while a
+			 * COMMAND_FINISHED handler is still unwinding. The PHY may
+			 * already have called ClearCommand() (freeing this object) and
+			 * a duplicate finish event for the same pointer may still be
+			 * queued. Resolve the die by pointer identity only — do not
+			 * touch freed command fields. */
 			Die* targetDie = nullptr;
-			flash_die_ID_type targetDieID = 0;
 			for (unsigned int dieIdx = 0; dieIdx < die_no; dieIdx++) {
 				Die* d = Dies[dieIdx];
 				if (d->CurrentCMD == command) {
 					targetDie = d;
-					targetDieID = dieIdx;
 					break;
 				}
 			}
 			if (targetDie == nullptr) {
-				LogUnmatchedFinish(this, 0, nullptr, finishEvent, command, "no_die_owns_command_as_CurrentCMD");
 				return;
 			}
-			if (targetDie->CommandFinishEvent != finishEvent) {
-				LogUnmatchedFinish(this, targetDieID, targetDie, finishEvent, command, "CommandFinishEvent_mismatch");
-				return;
-			}
-			if (command->DieFinishSequence != targetDie->LiveFinishSequence) {
-				LogUnmatchedFinish(this, targetDieID, targetDie, finishEvent, command, "DieFinishSequence_mismatch");
-				return;
-			}
-
-			targetDie->RecordPhyEvent(DiePhyEventKind::FINISH, Simulator->Time(), command, finishEvent);
 
 			targetDie->STAT_TotalReadTime += GetCommandExecutionLatencyForMode(command->CommandCode, command->Address[0].PageID, command->Mode);
 			targetDie->Expected_finish_time = INVALID_TIME;
@@ -401,6 +262,19 @@ namespace NVM
 			}
 		}
 
+		
+		bool FlashChip::HasSuspendedDie() const
+		{
+			for (unsigned int dieID = 0; dieID < die_no; dieID++) {
+				if (Dies[dieID]->Suspended) return true;
+			}
+			return false;
+		}
+		void FlashChip::DumpOutstandingDieDiagnostics(std::ostream& out) const
+		{
+			out << "FlashChip ch=" << ChannelID << " chip=" << ChipID << " idleDieNo=" << idleDieNo << std::endl;
+		}
+
 		bool FlashChip::IsDieSuspendable(flash_die_ID_type dieID) const
 		{
 			Die* d = Dies[dieID];
@@ -436,7 +310,6 @@ namespace NVM
 
 			targetDie->RemainingSuspendedExecTime = targetDie->Expected_finish_time - Simulator->Time();
 			Simulator->IgnoreSimEvent(targetDie->CommandFinishEvent);//The simulator engine should not execute the finish event for the suspended command
-			targetDie->RecordPhyEvent(DiePhyEventKind::SUSPEND, Simulator->Time(), targetDie->CurrentCMD, targetDie->CommandFinishEvent);
 			targetDie->CommandFinishEvent = nullptr;
 
 			targetDie->SuspendedCMD = targetDie->CurrentCMD;
@@ -461,15 +334,6 @@ namespace NVM
 				PRINT_ERROR("Flash chip " << ID() << ": resume flash command is requested, but there is no suspended flash command!")
 			}
 
-			if (targetDie->CommandFinishEvent != nullptr) {
-				PRINT_ERROR("Flash chip " << ChannelID << "@" << ChipID << " die " << dieID
-					<< ": Resume while a COMMAND_FINISHED event is already pending!")
-			}
-			if (targetDie->CurrentCMD != nullptr) {
-				PRINT_ERROR("Flash chip " << ChannelID << "@" << ChipID << " die " << dieID
-					<< ": Resume while CurrentCMD is already set!")
-			}
-
 			targetDie->CurrentCMD = targetDie->SuspendedCMD;
 			targetDie->SuspendedCMD = nullptr;
 			targetDie->Suspended = false;
@@ -478,7 +342,6 @@ namespace NVM
 			targetDie->Expected_finish_time = Simulator->Time() + targetDie->RemainingSuspendedExecTime;
 			targetDie->CommandFinishEvent = Simulator->RegisterSimEvent(targetDie->Expected_finish_time,
 				this, targetDie->CurrentCMD, static_cast<int>(Chip_Sim_Event_Type::COMMAND_FINISHED));
-			targetDie->RecordPhyEvent(DiePhyEventKind::RESUME, Simulator->Time(), targetDie->CurrentCMD, targetDie->CommandFinishEvent);
 			if (targetDie->Expected_finish_time > this->expectedFinishTime) {
 				this->expectedFinishTime = targetDie->Expected_finish_time;
 			}

@@ -96,6 +96,8 @@ namespace SSD_Components
 	private:
 		void transferReadDataFromChip(ChipBookKeepingEntry* chipBKE, DieBookKeepingEntry* dieBKE, NVMTransactionFlash* tr);
 		void performInterleavedCmdDataTransfer(NVM::FlashMemory::FlashChip* chip, DieBookKeepingEntry* bookKeepingEntry);
+		bool ChipHasNoActiveTransferWork(const ChipBookKeepingEntry* chipBKE) const;
+		void resumeSuspendedProgramsIfIdle(NVM::FlashMemory::FlashChip* chip, ChipBookKeepingEntry* chipBKE);
 		void sendResumeCommandToChip(NVM::FlashMemory::FlashChip* chip, ChipBookKeepingEntry* chipBKE);
 		static void handleReadySignalFromChip(void* context, NVM::FlashMemory::FlashChip* chip, NVM::FlashMemory::Flash_Command* command);
 
