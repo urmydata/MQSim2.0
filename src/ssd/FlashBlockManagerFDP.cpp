@@ -351,7 +351,7 @@ namespace SSD_Components
         plane_record->checkBookkeepingCorrectness(page_address);
     }
 
-    void FlashBlockManagerFDP::InvalidateDataFrontierPageForSwaPadding(
+    NVM::FlashMemory::PhysicalPageAddress FlashBlockManagerFDP::InvalidateDataFrontierPageForSwaPadding(
         stream_id_type streamId,
         uint16_t ruh,
         const NVM::FlashMemory::PhysicalPageAddress& plane_address)
@@ -372,6 +372,7 @@ namespace SSD_Components
             gc_and_wl_unit->CheckGcRequired(plane_record->getFreeBlockPoolSize(), plane_address);
         }
         plane_record->checkBookkeepingCorrectness(target);
+        return target;
     }
 
     void FlashBlockManagerFDP::ResolveForegroundPlacementIdentifier(NVMTransactionFlashWR* transaction)

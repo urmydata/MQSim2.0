@@ -1648,7 +1648,7 @@ namespace SSD_Components
 				const flash_plane_ID_type plane = domain->Plane_ids[(pageInSuperpage + pi) % planeCount];
 				NVM::FlashMemory::PhysicalPageAddress plane_address(
 					place.ChannelID, place.ChipID, place.DieID, plane, 0, 0);
-				fdp_mgr->InvalidateDataFrontierPageForSwaPadding(stream_id, ruh, plane_address);
+				(void)fdp_mgr->InvalidateDataFrontierPageForSwaPadding(stream_id, ruh, plane_address);
 				device_stats_.KV_SWA_Padding_Pages++;
 			}
 		}
@@ -3631,8 +3631,9 @@ namespace SSD_Components
 
 	void AddressMappingUnitPageLevel::planKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction)
 	{
-		UserRequest* ur = transaction->userIORequest;
-		const io_request_id_type reqId = ur != nullptr ? ur->ID : transaction->kvUserRequestId;
+		/* Never read transaction->userIORequest after the host may have completed the
+		 * request (PHY completion can re-enter here via overfull-plane drain). */
+		const io_request_id_type reqId = transaction->kvUserRequestId;
 		if (reqId.empty()) {
 			return;
 		}
@@ -3644,10 +3645,10 @@ namespace SSD_Components
 		const unsigned int totalDies = channels * chips * diesPerChip;
 		auto& place = swa_request_placement_[reqId];
 		if (place.pagesPlaced == 0) {
-			if (ur != nullptr) {
-				place.pagesTotal = static_cast<unsigned int>(ur->transactionList.size());
-			} else if (transaction->kvPagesTotal > 0) {
+			if (transaction->kvPagesTotal > 0) {
 				place.pagesTotal = transaction->kvPagesTotal;
+			} else if (transaction->userIORequest != nullptr) {
+				place.pagesTotal = static_cast<unsigned int>(transaction->userIORequest->transactionList.size());
 			}
 			auto assignDie = [&](unsigned int k) {
 				const unsigned int chIndex = k % channels;
@@ -3713,8 +3714,7 @@ namespace SSD_Components
 
 	void AddressMappingUnitPageLevel::commitKvLargeTierPagePlaced(NVMTransactionFlashWR* transaction)
 	{
-		UserRequest* ur = transaction->userIORequest;
-		const io_request_id_type reqId = ur != nullptr ? ur->ID : transaction->kvUserRequestId;
+		const io_request_id_type reqId = transaction->kvUserRequestId;
 		if (reqId.empty()) {
 			return;
 		}

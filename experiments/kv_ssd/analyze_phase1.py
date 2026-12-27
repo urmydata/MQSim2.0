@@ -61,6 +61,9 @@ class RunMetrics:
     ec_p999_ns: float | None = None
     waf: float | None = None
     effective_read_mbps: float | None = None
+    independent_read_mbps: float | None = None
+    offered_read_mbps: float | None = None
+    xml_workload_window_s: float | None = None
     gc_copyback_pages: int | None = None
     die_gc_imbalance: float | None = None
     returncode: int | None = None
@@ -182,6 +185,81 @@ def parse_simulation_elapsed_ns(result_xml: Path) -> float | None:
     return float(m.group(1)) * 1e9
 
 
+def parse_workload_window_seconds(result_xml: Path) -> float | None:
+    if not result_xml.is_file():
+        return None
+    text = result_xml.read_text(errors="replace")
+    m = re.search(r'Workload_Window_Seconds="([0-9.eE+-]+)"', text)
+    if not m:
+        m = re.search(
+            r"<Workload_Window_Seconds>([0-9.eE+-]+)</Workload_Window_Seconds>", text
+        )
+    return float(m.group(1)) if m else None
+
+
+def independent_read_mbps_from_requests(req_path: Path) -> float | None:
+    """Achieved read MB/s from serviced READ rows: sum(bytes) / active span."""
+    if not req_path.is_file():
+        return None
+    total_bytes = 0
+    t_min: int | None = None
+    t_max: int | None = None
+    n_read = 0
+    with req_path.open() as f:
+        for row in csv.DictReader(f):
+            if row.get("op") != "READ":
+                continue
+            try:
+                sectors = int(row["sectors"])
+                comp = int(row["completion_ns"])
+                arr = int(row["arrival_ns"])
+            except (KeyError, ValueError):
+                continue
+            if comp <= 0:
+                continue
+            total_bytes += sectors * 512
+            t_min = arr if t_min is None else min(t_min, arr)
+            t_max = comp if t_max is None else max(t_max, comp)
+            n_read += 1
+    if n_read == 0 or t_min is None or t_max is None or t_max <= t_min:
+        return None
+    return (total_bytes / (t_max - t_min)) * 1e3  # bytes/ns → MB/s
+
+
+def offered_read_mbps_from_batch_meta(regime: str) -> float | None:
+    """Offered read load implied by trace conversion at regime time_scale."""
+    mode = "ec" if regime == "ec" else "non_ec"
+    meta_path = GENERATED / f"p1_{mode}" / "batch_meta.csv"
+    if not meta_path.is_file():
+        return None
+    sys.path.insert(0, str(PKG_ROOT))
+    from run_phase1 import TIME_SCALE  # noqa: WPS433
+
+    time_scale = TIME_SCALE[mode]
+    from _trace_engine import GEOMETRY, SECTOR_BYTES
+
+    geo = GEOMETRY[("v4_flash", mode)]
+    read_bytes = 0
+    t_min: int | None = None
+    t_max: int | None = None
+    with meta_path.open() as f:
+        for row in csv.DictReader(f):
+            try:
+                arr = int(row["arrival_ns"])
+                n_read = int(row["shard_read_count"])
+            except (KeyError, ValueError):
+                continue
+            if n_read <= 0:
+                continue
+            read_bytes += n_read * geo.csa_sectors * SECTOR_BYTES
+            t_min = arr if t_min is None else min(t_min, arr)
+            t_max = arr if t_max is None else max(t_max, arr)
+    if t_min is None or t_max is None or t_max <= t_min:
+        return None
+    _ = time_scale  # arrival_ns already scaled in batch_meta
+    return (read_bytes / (t_max - t_min)) * 1e3
+
+
 def parse_stats_bandwidth(result_xml: Path) -> float | None:
     if not result_xml.is_file():
         return None
@@ -292,6 +370,9 @@ def analyze_run(run_dir: Path) -> RunMetrics | None:
     waf = parse_waf(result_xml)
 
     bw = parse_stats_bandwidth(result_xml)
+    win_s = parse_workload_window_seconds(result_xml)
+    indep_bw = independent_read_mbps_from_requests(req_files[0]) if req_files else None
+    offered_bw = offered_read_mbps_from_batch_meta(regime)
     gc_pages = parse_gc_copyback_pages(result_xml)
     die_imb = parse_die_gc_imbalance(result_xml)
     mapped_pct = parse_mapped_frac(run_dir / "mqsim_stdout.txt")
@@ -330,6 +411,9 @@ def analyze_run(run_dir: Path) -> RunMetrics | None:
         ec_p999_ns=ec_p999,
         waf=waf,
         effective_read_mbps=bw,
+        independent_read_mbps=indep_bw,
+        offered_read_mbps=offered_bw,
+        xml_workload_window_s=win_s,
         gc_copyback_pages=gc_pages,
         die_gc_imbalance=die_imb,
         mapped_frac_pct=mapped_pct,

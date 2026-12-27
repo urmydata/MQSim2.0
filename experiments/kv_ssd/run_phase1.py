@@ -28,7 +28,7 @@ TRACE_GEOMETRY_VERSION = "p1-256plane-v1"
 TIME_SCALE = {"non_ec": 0.12, "ec": 0.65}
 
 # Layout file seeds ~95% watermark occupancy (§2.2); workload XML carries the same target.
-INITIAL_OCCUPANCY_BY_REGIME = {"ne": "90", "ec": "84"}
+INITIAL_OCCUPANCY_BY_REGIME = {"ne": "90", "ec": "90"}
 MIN_MAPPED_FRAC_PCT = 90.0
 
 

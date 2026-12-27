@@ -81,7 +81,7 @@ namespace SSD_Components
          * DEFAULT_RUH_ value against the host-facing MAXPIDS_ bound a second
          * time, which would incorrectly reject it. */
         void ResolveForegroundPlacementIdentifier(NVMTransactionFlashWR* transaction) override;
-        void InvalidateDataFrontierPageForSwaPadding(
+        NVM::FlashMemory::PhysicalPageAddress InvalidateDataFrontierPageForSwaPadding(
             stream_id_type streamId,
             uint16_t ruh,
             const NVM::FlashMemory::PhysicalPageAddress& plane_address);

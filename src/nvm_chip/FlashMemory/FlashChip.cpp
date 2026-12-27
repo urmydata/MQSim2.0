@@ -171,7 +171,26 @@ namespace NVM
 
 		void FlashChip::finishCommandExecution(Flash_Command* command)
 		{
-			Die* targetDie = Dies[command->Address[0].DieID];
+			if (command == nullptr) {
+				return;
+			}
+			/* GC / channel-idle handlers can re-enter the simulator while a
+			 * COMMAND_FINISHED handler is still unwinding. The PHY may
+			 * already have called ClearCommand() (freeing this object) and
+			 * a duplicate finish event for the same pointer may still be
+			 * queued. Resolve the die by pointer identity only — do not
+			 * touch freed command fields. */
+			Die* targetDie = nullptr;
+			for (unsigned int dieIdx = 0; dieIdx < die_no; dieIdx++) {
+				Die* d = Dies[dieIdx];
+				if (d->CurrentCMD == command || d->SuspendedCMD == command) {
+					targetDie = d;
+					break;
+				}
+			}
+			if (targetDie == nullptr) {
+				return;
+			}
 
 			targetDie->STAT_TotalReadTime += GetCommandExecutionLatencyForMode(command->CommandCode, command->Address[0].PageID, command->Mode);
 			targetDie->Expected_finish_time = INVALID_TIME;
