@@ -138,9 +138,6 @@ namespace SSD_Components
 
 	void DataCacheManagerFlashSimple::tryBroadcastFreeSlotAvailableInCache(stream_id_type streamId)
 	{
-		if (!deferred_write_requests_.empty()) {
-			return;
-		}
 		if (wasUnderBackpressure && CanAcceptMoreUserIO()) {
 			wasUnderBackpressure = false;
 			BroadcastFreeSlotAvailableInCache(streamId);

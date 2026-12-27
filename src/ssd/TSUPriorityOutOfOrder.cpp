@@ -688,12 +688,6 @@ bool TSUPriorityOutOfOrder::serviceWriteTransaction(NVM::FlashMemory::FlashChip 
         }
         suspensionRequired = true;
         break;
-    case ChipStatus::WRITING:
-        if (DeviceParameterSet::Enable_Bimodal_Placement
-            && anyReadyWriteTargetsFreeDie(chip, sourceQueue1, sourceQueue2)) {
-            break;
-        }
-        return false;
     default:
         return false;
     }
