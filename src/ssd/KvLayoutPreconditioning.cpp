@@ -1,6 +1,7 @@
 #include "KvLayoutPreconditioning.h"
 
 #include <fstream>
+#include <cstdlib>
 #include <algorithm>
 #include <limits>
 #include <random>
@@ -18,6 +19,12 @@ namespace SSD_Components
 {
 	namespace
 	{
+		static bool seed_mapped_garbage_for_all_ablations()
+		{
+			const char* v = std::getenv("MQSIM_KV_SEED_MAPPED_GARBAGE_ALL");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}
+
 		static void trimToken(std::string& t)
 		{
 			const auto not_space = [](unsigned char c) { return !std::isspace(c); };
@@ -401,6 +408,11 @@ namespace SSD_Components
 			for (SwaRow& row : swa_rows) {
 				page_level->AllocateKvSwSuperpagePreconditioning(stream_id, row.lpas, swa_placement);
 			}
+		}
+
+		const bool seed_layout_overwrite_garbage = seed_mapped_garbage_for_all_ablations()
+			|| (DeviceParameterSet::Enable_Bimodal_Placement && !swa_rows.empty());
+		if (seed_layout_overwrite_garbage) {
 			std::map<LPA_type, page_status_type> layout_only;
 			for (const auto& [lpa, status] : lpa_union_out) {
 				if (filler_lpas.find(lpa) == filler_lpas.end()) {

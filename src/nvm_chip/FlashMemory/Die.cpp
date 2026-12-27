@@ -23,5 +23,16 @@ namespace NVM
 			}
 			delete[] Planes;
 		}
+
+		void Die::RecordPhyEvent(DiePhyEventKind kind, sim_time_type time, Flash_Command* command, MQSimEngine::SimEvent* finishEvent)
+		{
+			const unsigned int slot = PhyEventRingWriteIndex % DIE_PHY_EVENT_RING_CAP;
+			PhyEventRing[slot].Kind = kind;
+			PhyEventRing[slot].Time = time;
+			PhyEventRing[slot].FinishSequence = LiveFinishSequence;
+			PhyEventRing[slot].Command = command;
+			PhyEventRing[slot].FinishEvent = finishEvent;
+			PhyEventRingWriteIndex++;
+		}
 	}
 }

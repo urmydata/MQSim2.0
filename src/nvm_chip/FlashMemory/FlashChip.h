@@ -11,6 +11,7 @@
 #include "Flash_Command.h"
 #include <vector>
 #include <stdexcept>
+#include <iosfwd>
 
 namespace NVM
 {
@@ -69,9 +70,11 @@ namespace NVM
 				this->STAT_totalXferTime += (Simulator->Time() - this->lastTransferStart);
 				if (this->idleDieNo != die_no)
 					STAT_totalOverlappedXferExecTime += (Simulator->Time() - lastTransferStart);
-				this->Dies[command->Address[0].DieID]->STAT_TotalXferTime += (Simulator->Time() - lastTransferStart);
-
-				startCommandExecution(command);
+				Die* targetDie = this->Dies[command->Address[0].DieID];
+				targetDie->STAT_TotalXferTime += (Simulator->Time() - this->lastTransferStart);
+				if (!targetDie->Suspended) {
+					startCommandExecution(command);
+				}
 
 				this->lastTransferStart = INVALID_TIME;
 			}
@@ -80,9 +83,11 @@ namespace NVM
 				this->STAT_totalXferTime += (Simulator->Time() - this->lastTransferStart);
 				if (this->idleDieNo != die_no)
 					STAT_totalOverlappedXferExecTime += (Simulator->Time() - lastTransferStart);
-				this->Dies[command->Address[0].DieID]->STAT_TotalXferTime += (Simulator->Time() - lastTransferStart);
-
-				startCommandExecution(command);
+				Die* targetDie = this->Dies[command->Address[0].DieID];
+				targetDie->STAT_TotalXferTime += (Simulator->Time() - lastTransferStart);
+				if (!targetDie->Suspended) {
+					startCommandExecution(command);
+				}
 
 				this->lastTransferStart = INVALID_TIME;
 			}
@@ -199,6 +204,11 @@ namespace NVM
 				}
 			}
 
+			static uint64_t UnmatchedFinishEventCount();
+			bool HasSuspendedDie() const;
+			bool DieHasOutstandingPhyWork(flash_die_ID_type dieID) const;
+			void DumpOutstandingDieDiagnostics(std::ostream& out) const;
+
 			bool IsDieSuspendable(flash_die_ID_type dieID) const;
 			void Suspend(flash_die_ID_type dieID);
 			void Resume(flash_die_ID_type dieID);
@@ -233,7 +243,7 @@ namespace NVM
 			sim_time_type STAT_totalExecTime, STAT_totalXferTime, STAT_totalOverlappedXferExecTime;
 
 			void startCommandExecution(Flash_Command* command);
-			void finishCommandExecution(Flash_Command* command);
+			void finishCommandExecution(MQSimEngine::SimEvent* finishEvent, Flash_Command* command);
 			void broadcastReadySignal(Flash_Command* command);
 			std::vector<std::pair<void*, ChipReadySignalHandlerType> > connectedReadyHandlers;
 		};

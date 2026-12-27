@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -188,6 +189,8 @@ def run_one(
 
     t0 = time.time()
     mqsim = Path(mqsim).resolve()
+    run_env = os.environ.copy()
+    run_env["MQSIM_PHASE1_RESULTS_MD"] = str(PKG_ROOT / "PHASE1_RESULTS.md")
     proc = subprocess.run(
         [str(mqsim), "-i", "ssdconfig.xml", "-w", "workload.xml"],
         cwd=run_dir,
@@ -195,6 +198,7 @@ def run_one(
         text=True,
         timeout=timeout,
         stdin=subprocess.DEVNULL,
+        env=run_env,
     )
     meta["returncode"] = proc.returncode
     meta["wall_seconds"] = round(time.time() - t0, 2)

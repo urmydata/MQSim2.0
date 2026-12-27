@@ -145,10 +145,8 @@ namespace SSD_Components {
 	
 	inline bool NVMPHYONFINVDDR2::IsDieAvailable(NVM::FlashMemory::FlashChip* chip, flash_die_ID_type dieID)
 	{
-		// Exactly the condition SendCommandToChip tests before it will accept a
-		// command that does not carry suspendRequired.  Kept as one expression so
-		// the two cannot drift apart.
-		return bookKeepingTable[chip->ChannelID][chip->ChipID].Die_book_keeping_records[dieID].Free;
+		DieBookKeepingEntry* dieBKE = &bookKeepingTable[chip->ChannelID][chip->ChipID].Die_book_keeping_records[dieID];
+		return dieBKE->Free && !dieBKE->Suspended;
 	}
 
 	inline bool NVMPHYONFINVDDR2::IsDieSuspendable(NVM::FlashMemory::FlashChip* chip, flash_die_ID_type dieID)
@@ -235,6 +233,14 @@ namespace SSD_Components {
 		* then something illegarl is happening*/
 		if (target_channel->GetStatus() == BusChannelStatus::BUSY && chipBKE->OngoingDieCMDTransfers.size() == 0) {
 			PRINT_ERROR("Bus " << target_channel->ChannelID << ": starting communication on a busy flash channel!");
+		}
+
+		if (dieBKE->Suspended) {
+			PRINT_ERROR("Channel " << transaction_list.front()->address.ChannelID
+				<< ", chip " << transaction_list.front()->address.ChipID
+				<< ", die " << transaction_list.front()->address.DieID
+				<< ": a command was issued while a suspended flash operation is still outstanding on this die."
+				" Resume must complete (sendResumeCommandToChip) before new dispatch.");
 		}
 
 		sim_time_type suspendTime = 0;
@@ -614,10 +620,8 @@ namespace SSD_Components {
 						chipBKE->Status = ChipStatus::WAIT_FOR_DATA_OUT;
 					}
 				}
-				if (chipBKE->Status == ChipStatus::IDLE) {
-					if (dieBKE->Suspended) {
-						sendResumeCommandToChip(targetChip, chipBKE);
-					}
+				if (chipBKE->Status == ChipStatus::IDLE && chipBKE->HasSuspend) {
+					sendResumeCommandToChip(targetChip, chipBKE);
 				}
 				targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
 				break;
@@ -908,7 +912,15 @@ namespace SSD_Components {
 			}
 
 		}
+		chipBKE->HasSuspend = false;
+		for (unsigned int syncDie = 0; syncDie < die_no_per_chip; syncDie++) {
+			if (chipBKE->Die_book_keeping_records[syncDie].Suspended) {
+				chipBKE->HasSuspend = true;
+				break;
+			}
+		}
 	}
+
 }
 
 namespace SSD_Components {
@@ -977,6 +989,14 @@ namespace SSD_Components {
 			&& !target_channel->ScaArbiter->CABusOwnedBy(targetChip->ChipID, die_id)
 			&& chipBKE->OngoingDieCMDTransfers.size() == 0) {
 			PRINT_ERROR("SCA CA bus " << target_channel->ChannelID << ": starting communication on a busy CA bus!");
+		}
+
+		if (dieBKE->Suspended) {
+			PRINT_ERROR("Channel " << transaction_list.front()->address.ChannelID
+				<< ", chip " << transaction_list.front()->address.ChipID
+				<< ", die " << die_id
+				<< ": a command was issued while a suspended flash operation is still outstanding on this die."
+				" Resume must complete (sendResumeCommandToChip) before new dispatch.");
 		}
 
 		sim_time_type suspendTime = 0;
@@ -1760,10 +1780,8 @@ namespace SSD_Components {
 								chipBKE->Status = ChipStatus::WAIT_FOR_DATA_OUT;
 							}
 						}
-						if (chipBKE->Status == ChipStatus::IDLE) {
-							if (dieBKE->Suspended) {
-								sendResumeCommandToChip(targetChip, chipBKE);
-							}
+						if (chipBKE->Status == ChipStatus::IDLE && chipBKE->HasSuspend) {
+							sendResumeCommandToChip(targetChip, chipBKE);
 						}
 						break;
 					}

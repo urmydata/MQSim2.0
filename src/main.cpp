@@ -24,6 +24,9 @@
 #include "ssd/AddressMappingUnitPageLevel.h"
 #include "ssd/DataCacheManagerFlashSimple.h"
 #include "ssd/HostInterfaceNVMe.h"
+#include "ssd/NVMPHYONFI.h"
+#include "nvm_chip/FlashMemory/FlashChip.h"
+#include "sim/Engine.h"
 
 using namespace std;
 
@@ -318,6 +321,7 @@ std::vector<std::vector<IOFlowParameterSet*>*>* read_workload_definitions(const 
 }
 
 static size_t PrintQuiescenceDiagnostics(StorageSubsystem* ss);
+static void DumpAndAppendPhyDieStateH1(SSD_Components::FTL* ftl);
 
 static void PrintBimodalWaitForGraph(StorageSubsystem* ss, const std::string& output_path)
 {
@@ -667,6 +671,36 @@ static size_t PrintHostInterfaceBacklog(SSD_Components::HostInterfaceBase* hi)
 	return total_backlog;
 }
 
+static void DumpAndAppendPhyDieStateH1(SSD_Components::FTL* ftl)
+{
+	if (ftl == nullptr || ftl->PHY == nullptr) {
+		return;
+	}
+	std::ostringstream buf;
+	buf << "\n### H1 PHY outstanding die dump (sim_time=" << Simulator->Time() << ")\n\n";
+	buf << "unmatched_finish_events=" << NVM::FlashMemory::FlashChip::UnmatchedFinishEventCount() << "\n\n";
+	for (unsigned int ch = 0; ch < DeviceParameterSet::Flash_Channel_Count; ch++) {
+		for (unsigned int c = 0; c < DeviceParameterSet::Chip_No_Per_Channel; c++) {
+			NVM::FlashMemory::FlashChip* chip = ftl->PHY->GetChip(ch, c);
+			if (ftl->PHY->GetChipStatus(chip) == SSD_Components::ChipStatus::IDLE
+				&& !ftl->PHY->HasSuspendedCommand(chip)) {
+				continue;
+			}
+			chip->DumpOutstandingDieDiagnostics(buf);
+			buf << "\n";
+		}
+	}
+	const std::string block = buf.str();
+	cout << block;
+	const char* resultsPath = std::getenv("MQSIM_PHASE1_RESULTS_MD");
+	if (resultsPath != nullptr && resultsPath[0] != '\0') {
+		std::ofstream out(resultsPath, std::ios::app);
+		if (out) {
+			out << block;
+		}
+	}
+}
+
 static size_t PrintQuiescenceDiagnostics(StorageSubsystem* ss)
 {
 	const size_t host_backlog = PrintHostInterfaceBacklog(ss->GetHostInterface());
@@ -699,6 +733,9 @@ static size_t PrintQuiescenceDiagnostics(StorageSubsystem* ss)
 	if (hopw) {
 		if (phy_out) {
 			cout << "  quiescence classifier: H1 (PHY outstanding — stale COMMAND_FINISHED / die bookkeeping)" << endl;
+			cout << "  FlashChip unmatched COMMAND_FINISHED events (lifetime): "
+				<< NVM::FlashMemory::FlashChip::UnmatchedFinishEventCount() << endl;
+			DumpAndAppendPhyDieStateH1(ftl);
 		} else if (tsu_out) {
 			cout << "  quiescence classifier: H2 (TSU queued, PHY idle — queue selection / lost Schedule)" << endl;
 		}

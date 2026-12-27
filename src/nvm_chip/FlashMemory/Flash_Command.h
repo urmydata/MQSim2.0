@@ -48,6 +48,9 @@ namespace NVM
 			// block, so one value suffices. Defaults to NATIVE so a command
 			// built without ever touching this field behaves exactly as before.
 			BlockDensityMode Mode = BlockDensityMode::NATIVE;
+			/* Set by FlashChip::startCommandExecution; must match the die's live
+			 * finish binding when COMMAND_FINISHED fires. */
+			uint64_t DieFinishSequence = 0;
 		};
 	}
 }
