@@ -312,8 +312,10 @@ def main() -> int:
         "Factorial ablations (Ideas 1–3): `B0`, `I1`, `I2`, `I3`, `I1+I2`, `I1+I3`, "
         "`I2+I3`, `I1+I2+I3` (`full`), × P1-NE and P1-EC (toolagent[:3000], shard 0).",
         "",
-        "Warm-up: **40%** initial logical occupancy (generic FDT preconditioning). "
-        "Bob layout-file sync (§2.5) is not yet wired for bimodal plane rules; "
+        "Warm-up: **28%** (P1-NE) / **40%** (P1-EC) initial logical occupancy — "
+        "below the trace **95%** replay watermark because FDP per-plane packing on "
+        "§2.2.3 geometry fails at higher global occupancy until layout-file sync (§2.5). "
+        "Generic FTL preconditioning; Bob layout file not wired for bimodal plane rules; "
         "Phase-1 FDP uses **lazy per-RUH frontiers** so §2.2.3 geometries "
         "(21/18 blocks/plane) can construct — stock MQSim eager frontiers need "
         "≈33 blocks/plane; on default example geometries (128+ blocks/plane) lazy "
