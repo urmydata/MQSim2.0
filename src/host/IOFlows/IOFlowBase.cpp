@@ -606,6 +606,9 @@ IOFlowBase::IOFlowBase(
 		}
 
 		sqe->Command_Identifier = request->IO_queue_info;
+		sqe->KvBatchId = request->kvBatchId;
+		sqe->KvSizeClass = static_cast<uint8_t>(request->kvSizeClass);
+		sqe->KvHintPresent = request->kvHintPresent ? 1 : 0;
 		if (request->Type == Host_IO_Request_Type::READ) {
 			sqe->Opcode = NVME_READ_OPCODE;
 			sqe->Command_specific[0] = (uint32_t) request->Start_LBA;
@@ -639,8 +642,13 @@ IOFlowBase::IOFlowBase(
 			sqe->Command_specific[0] = (uint32_t)request->Start_LBA;
 			sqe->Command_specific[1] = (uint32_t)(request->Start_LBA >> 32);
 			sqe->Command_specific[2] = ((uint32_t)((uint16_t)request->LBA_count)) & (uint32_t)(0x0000ffff);
-			sqe->Command_specific[4] = request->Placement_Identifier.Reclaim_Group_Identifier; //A hack to communicate FDP data
-			sqe->Command_specific[5] = request->Placement_Identifier.placementHandle; //A hack to communicate FDP data
+			if (request->kvHintPresent) {
+				sqe->Command_specific[4] = 0;
+				sqe->Command_specific[5] = request->Placement_Identifier.placementHandle;
+			} else {
+				sqe->Command_specific[4] = request->Placement_Identifier.Reclaim_Group_Identifier; //A hack to communicate FDP data
+				sqe->Command_specific[5] = request->Placement_Identifier.placementHandle; //A hack to communicate FDP data
+			}
 			sqe->PRP_entry_1 = write_data_address;//Dummy address uniquely identifies this write DMA
 			sqe->PRP_entry_2 = write_data_address + 0x1000;//Dummy second PRP
 		}

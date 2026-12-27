@@ -8,6 +8,7 @@
 #include "Host_Interface_Defs.h"
 #include "NVMTransaction.h"
 #include "FDPPlacementIdentifierType.h"
+#include "KvWorkloadHints.h"
 
 namespace SSD_Components
 {
@@ -50,6 +51,8 @@ namespace SSD_Components
 		UserRequest* jbofParent = nullptr;
 		unsigned int jbofChildCount = 0;
 		unsigned int jbofOutstandingChildren = 0;
+		uint64_t kvBatchId = 0;
+		KvSizeClass kvSizeClass = KvSizeClass::OTHER;
 	private:
 		static unsigned int lastId_;
 	};

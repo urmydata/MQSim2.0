@@ -3,6 +3,9 @@
 #include <string>
 #include "TSUBase.h"
 #include "NVMTransactionFlashWR.h"
+#include "NVMTransactionFlashRD.h"
+#include "DeviceParameterSet.h"
+#include "GCAndWLUnitBase.h"
 #include "../nvm_chip/FlashMemory/FlashParameterSet.h"
 #include "FlashBlockManagerBase.h"
 
@@ -107,6 +110,9 @@ namespace SSD_Components
 		if (self->_NVMController->GetChannelStatus(chip->ChannelID) == BusChannelStatus::IDLE) {
 			self->processChipRequests(chip);
 		}
+		if (DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase && self->ftl != nullptr && self->ftl->GC_and_WL_Unit != nullptr) {
+			self->ftl->GC_and_WL_Unit->TryProactiveZeroCopyErase(chip);
+		}
 		if (self->transaction_receive_slots.size() > 0) {
 			self->opened_scheduling_reqs = 1;
 			self->Schedule();
@@ -206,6 +212,12 @@ namespace SSD_Components
 		};
 		indexQueue(sourceQueue1);
 		indexQueue(sourceQueue2);
+
+		if (transactionType == Transaction_Type::READ && batch_straggler_enabled_) {
+			for (auto& dieEntry : pageEncounterOrder) {
+				PromoteStragglerPages(dieEntry.first, pageEncounterOrder, dieToPageToTr);
+			}
+		}
 
 		flash_die_ID_type startDie = (sourceQueue1 != nullptr && sourceQueue1->size() > 0)
 			? sourceQueue1->front()->address.DieID
@@ -739,5 +751,107 @@ namespace SSD_Components
 		if (chipStatus == ChipStatus::IDLE && channelStatus == BusChannelStatus::IDLE) {
 			dispatchOneShotForChip(chip, &key, false);
 		}
+	}
+
+	void TSUBase::ConfigureKvSchedulingFromParameters()
+	{
+		batch_straggler_enabled_ = DeviceParameterSet::Enable_Batch_Straggler_TSU;
+		straggler_completion_ratio_ = DeviceParameterSet::Straggler_Completion_Ratio;
+		straggler_remaining_pages_ = DeviceParameterSet::Straggler_Remaining_Pages;
+		straggler_max_suspend_count_ = DeviceParameterSet::Straggler_Max_Suspend_Count;
+		straggler_suspend_threshold_ns_ = DeviceParameterSet::Straggler_Suspend_Threshold_ns;
+		straggler_max_consecutive_promotions_ = DeviceParameterSet::Straggler_Max_Consecutive_Promotions;
+	}
+
+	bool TSUBase::IsStragglerRead(const NVMTransactionFlash* tr) const
+	{
+		if (!batch_straggler_enabled_ || tr == nullptr || tr->type != Transaction_Type::READ
+			|| tr->source != Transaction_Source_Type::USERIO || tr->userIORequest == nullptr) {
+			return false;
+		}
+		const BatchProgressTracker* b = batch_registry_.Find(tr->userIORequest->kvBatchId);
+		if (b == nullptr || b->arrivedReadPages == 0) {
+			return false;
+		}
+		const unsigned int remaining = b->arrivedReadPages - b->completedReadPages;
+		const double ratio = static_cast<double>(b->completedReadPages) / static_cast<double>(b->arrivedReadPages);
+		return ratio >= straggler_completion_ratio_ || remaining <= straggler_remaining_pages_;
+	}
+
+	void TSUBase::PromoteStragglerPages(flash_die_ID_type die,
+		std::unordered_map<flash_die_ID_type, std::vector<flash_page_ID_type>>& pageEncounterOrder,
+		const std::unordered_map<flash_die_ID_type, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>>& dieToPageToTr)
+	{
+		auto orderIt = pageEncounterOrder.find(die);
+		auto dieIt = dieToPageToTr.find(die);
+		if (orderIt == pageEncounterOrder.end() || dieIt == dieToPageToTr.end()) {
+			return;
+		}
+		std::vector<flash_page_ID_type>& order = orderIt->second;
+		bool promoted_group = false;
+		std::stable_partition(order.begin(), order.end(), [&](flash_page_ID_type pageId) {
+			auto pageIt = dieIt->second.find(pageId);
+			if (pageIt == dieIt->second.end() || pageIt->second.empty()) {
+				return false;
+			}
+			for (NVMTransactionFlash* tr : pageIt->second) {
+				if (IsStragglerRead(tr)) {
+					promoted_group = true;
+					return true;
+				}
+			}
+			return false;
+		});
+		if (promoted_group && kv_device_stats_ != nullptr) {
+			kv_device_stats_->KV_Straggler_Page_Promotions++;
+		}
+	}
+
+	sim_time_type TSUBase::EffectiveReadSuspendThreshold(const NVMTransactionFlash* frontTr, sim_time_type defaultThreshold) const
+	{
+		if (!batch_straggler_enabled_ || frontTr == nullptr || !IsStragglerRead(frontTr)) {
+			return defaultThreshold;
+		}
+		return straggler_suspend_threshold_ns_;
+	}
+
+	void TSUBase::NotifyKvUserRequestArrived(UserRequest* r)
+	{
+		if (!batch_straggler_enabled_ || r == nullptr) {
+			return;
+		}
+		batch_registry_.OnRequestArrived(r);
+	}
+
+	void TSUBase::NotifyKvReadPageArrived(NVMTransactionFlash* tr)
+	{
+		if (!batch_straggler_enabled_ || tr == nullptr || tr->type != Transaction_Type::READ
+			|| tr->source != Transaction_Source_Type::USERIO || tr->userIORequest == nullptr
+			|| tr->userIORequest->kvBatchId == 0) {
+			return;
+		}
+		BatchProgressTracker* b = batch_registry_.Acquire(tr->userIORequest->kvBatchId);
+		b->arrivedReadPages++;
+	}
+
+	void TSUBase::NotifyKvReadPageCompleted(NVMTransactionFlash* tr)
+	{
+		if (!batch_straggler_enabled_ || tr == nullptr || tr->type != Transaction_Type::READ
+			|| tr->source != Transaction_Source_Type::USERIO || tr->userIORequest == nullptr
+			|| tr->userIORequest->kvBatchId == 0) {
+			return;
+		}
+		if (auto* rd = dynamic_cast<NVMTransactionFlashRD*>(tr); rd != nullptr && rd->RelatedWrite != nullptr) {
+			return;
+		}
+		batch_registry_.OnReadPageCompleted(tr->userIORequest);
+	}
+
+	void TSUBase::NotifyKvUserRequestCompleted(UserRequest* r)
+	{
+		if (!batch_straggler_enabled_ || r == nullptr) {
+			return;
+		}
+		batch_registry_.OnRequestCompleted(r);
 	}
 }

@@ -12,9 +12,14 @@
 #include "FTL.h"
 #include "NVMPHYONFINVDDR2.h"
 #include "Flash_Transaction_Queue.h"
+#include "BatchProgressTracker.h"
+#include "UserRequest.h"
+#include "KvWorkloadHints.h"
 
 namespace SSD_Components
 {
+	class DeviceStats;
+
 enum class Flash_Scheduling_Type
 {
 	OUT_OF_ORDER,
@@ -101,6 +106,13 @@ public:
 	}
 	/** Total sectors of user IO transactions in UserReadTRQueue + UserWriteTRQueue (for backpressure). */
 	virtual unsigned int GetTotalUserQueueDepthInSectors() const = 0;
+	virtual unsigned int GetChipQueueLoad(flash_channel_ID_type channel, flash_chip_ID_type chip) const = 0;
+	void NotifyKvUserRequestArrived(UserRequest* r);
+	void NotifyKvReadPageArrived(NVMTransactionFlash* tr);
+	void NotifyKvReadPageCompleted(NVMTransactionFlash* tr);
+	void NotifyKvUserRequestCompleted(UserRequest* r);
+	void ConfigureKvSchedulingFromParameters();
+	void SetKvDeviceStats(DeviceStats* stats) { kv_device_stats_ = stats; }
 	/* Stage B2 physical-quiescence barrier.  True iff ANY transaction is
 	 * currently queued anywhere in this TSU -- the staging list
 	 * (transaction_receive_slots) or any per-(channel,chip[,priority]) queue
@@ -257,6 +269,21 @@ protected:
 
 	bool oneShotProgrammingEnabled;
 	unsigned int oneShotBundleSize;
+	BatchRegistry batch_registry_;
+	bool batch_straggler_enabled_ = false;
+	double straggler_completion_ratio_ = 0.85;
+	unsigned int straggler_remaining_pages_ = 2;
+	unsigned int straggler_max_suspend_count_ = 2;
+	sim_time_type straggler_suspend_threshold_ns_ = 0;
+	unsigned int straggler_max_consecutive_promotions_ = 8;
+	std::unordered_map<flash_die_ID_type, unsigned int> straggler_consecutive_promotions_;
+	std::unordered_map<ChipDieKey, unsigned int, ChipDieKeyHash> active_command_suspend_count_;
+	DeviceStats* kv_device_stats_ = nullptr;
+	bool IsStragglerRead(const NVMTransactionFlash* tr) const;
+	void PromoteStragglerPages(flash_die_ID_type die,
+		std::unordered_map<flash_die_ID_type, std::vector<flash_page_ID_type>>& pageEncounterOrder,
+		const std::unordered_map<flash_die_ID_type, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>>& dieToPageToTr);
+	sim_time_type EffectiveReadSuspendThreshold(const NVMTransactionFlash* frontTr, sim_time_type defaultThreshold) const;
 	sim_time_type oneShotBufferTimeout;
 	std::unordered_map<WordlineBufferKey, std::vector<BufferedWriteEntry>, WordlineBufferKeyHash> wordlineWriteBuffers;
 	std::unordered_map<WordlineBufferKey, sim_time_type, WordlineBufferKeyHash> wordlineDeadlines;

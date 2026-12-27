@@ -1,5 +1,8 @@
 #include "DataCacheManagerBase.h"
 #include "FTL.h"
+#include "TSUBase.h"
+#include "NVMTransactionFlash.h"
+#include "FTL.h"
 #include "AddressMappingUnitBase.h"
 #include "NVMTransactionFlashRD.h"
 
@@ -68,6 +71,29 @@ namespace SSD_Components
 		if (ism != nullptr) {
 			ism->UpdateTransactionStatistics(transaction);
 		}
+		auto* flash = dynamic_cast<NVMTransactionFlash*>(transaction);
+		if (flash != nullptr) {
+			FTL* ftl = static_cast<FTL*>(nvm_firmware);
+			if (ftl != nullptr && ftl->TSU != nullptr) {
+				ftl->TSU->NotifyKvReadPageCompleted(flash);
+			}
+		}
+	}
+
+	void DataCacheManagerBase::NotifyKvUserRequestArrived(UserRequest* request)
+	{
+		FTL* ftl = static_cast<FTL*>(nvm_firmware);
+		if (ftl != nullptr && ftl->TSU != nullptr) {
+			ftl->TSU->NotifyKvUserRequestArrived(request);
+		}
+	}
+
+	void DataCacheManagerBase::NotifyKvUserRequestCompleted(UserRequest* request)
+	{
+		FTL* ftl = static_cast<FTL*>(nvm_firmware);
+		if (ftl != nullptr && ftl->TSU != nullptr) {
+			ftl->TSU->NotifyKvUserRequestCompleted(request);
+		}
 	}
 
 	void DataCacheManagerBase::handleUserRequestArrivedSignal(void* context, UserRequest* user_request)
@@ -88,6 +114,7 @@ namespace SSD_Components
 		 * A deallocate touches no flash: each LPA's mapping entry is cleared and its physical
 		 * page marked invalid, and the request retires immediately. GC then reclaims those pages
 		 * without copying them. */
+		self->NotifyKvUserRequestArrived(user_request);
 		if (user_request->type == UserRequestType::TRIM) {
 			FTL* ftl = static_cast<FTL*>(self->nvm_firmware);
 			for (NVMTransaction* tr : user_request->transactionList) {

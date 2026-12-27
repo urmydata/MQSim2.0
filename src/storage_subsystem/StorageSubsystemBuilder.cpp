@@ -301,6 +301,7 @@ SSDDevice* StorageSubsystemBuilder::buildSSDDevice(DeviceParameterSet parameters
 		}
 		Simulator->AddObject(tsu);
 		ftl->TSU = tsu;
+		tsu->SetKvDeviceStats(&ftl->Statistics());
 
 		//Step 6: create Flash_Block_Manager
 		SSD_Components::FlashBlockManagerBase* fbm = nullptr;

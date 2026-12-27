@@ -1,5 +1,8 @@
 #include <set>
 #include "GCAndWLUnitBase.h"
+#include "DeviceParameterSet.h"
+#include "../sim/Engine.h"
+#include "NVMTransactionFlashER.h"
 #include "AddressMappingUnitBase.h"
 #include "FlashBlockManagerBase.h"
 #include "TSUBase.h"
@@ -1119,5 +1122,70 @@ namespace SSD_Components
 		}
 
 		tsu->Schedule();
+	}
+
+	uint64_t GCAndWLUnitBase::EncodeBlockAddress(const NVM::FlashMemory::PhysicalPageAddress& page_address)
+	{
+		return (static_cast<uint64_t>(page_address.ChannelID) << 48)
+			| (static_cast<uint64_t>(page_address.ChipID) << 40)
+			| (static_cast<uint64_t>(page_address.DieID) << 32)
+			| (static_cast<uint64_t>(page_address.PlaneID) << 24)
+			| static_cast<uint64_t>(page_address.BlockID);
+	}
+
+	void GCAndWLUnitBase::RegisterProactiveZeroCopyCandidate(const NVM::FlashMemory::PhysicalPageAddress& page_address)
+	{
+		if (!DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase) {
+			return;
+		}
+		proactive_zero_copy_candidates_.insert(EncodeBlockAddress(page_address));
+	}
+
+	void GCAndWLUnitBase::TryProactiveZeroCopyErase(NVM::FlashMemory::FlashChip* chip)
+	{
+		if (!DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase || proactive_zero_copy_candidates_.empty()) {
+			return;
+		}
+		for (auto it = proactive_zero_copy_candidates_.begin(); it != proactive_zero_copy_candidates_.end(); ) {
+			const uint64_t enc = *it;
+			const flash_channel_ID_type ch = static_cast<flash_channel_ID_type>(enc >> 48);
+			const flash_chip_ID_type c = static_cast<flash_chip_ID_type>((enc >> 40) & 0xFF);
+			if (ch != chip->ChannelID || c != chip->ChipID) {
+				++it;
+				continue;
+			}
+			NVM::FlashMemory::PhysicalPageAddress addr;
+			addr.ChannelID = ch;
+			addr.ChipID = c;
+			addr.DieID = static_cast<flash_die_ID_type>((enc >> 32) & 0xFF);
+			addr.PlaneID = static_cast<flash_plane_ID_type>((enc >> 24) & 0xFF);
+			addr.BlockID = static_cast<flash_block_ID_type>(enc & 0xFFFFFF);
+			addr.PageID = 0;
+			PlaneBookKeepingType* pbke = block_manager->GetPlaneBookkeepingEntry(addr);
+			BlockPoolSlotType* block = &pbke->Blocks[addr.BlockID];
+			if (block->Current_page_write_index != pages_no_per_block
+				|| block->Invalid_page_count != pages_no_per_block
+				|| !isSafeGcWlCandidate(pbke, addr.BlockID)
+				|| pbke->Ongoing_erase_operations.count(addr.BlockID) > 0
+				|| block->Ongoing_user_read_count != 0
+				|| block->Holds_mapping_data) {
+				it = proactive_zero_copy_candidates_.erase(it);
+				continue;
+			}
+			if (pbke->Ongoing_erase_operations.size() >= max_ongoing_gc_reqs_per_plane) {
+				++it;
+				continue;
+			}
+			proactive_zero_copy_candidates_.erase(it++);
+			block_manager->GCWLStarted(addr);
+			pbke->Ongoing_erase_operations.insert(addr.BlockID);
+			device_stats_.Total_gc_executions++;
+			device_stats_.KV_Proactive_ZeroCopy_Erases++;
+			tsu->PrepareForTransactionSubmit();
+			NVMTransactionFlashER* erase_tr = new NVMTransactionFlashER(Transaction_Source_Type::GC_WL, block->Stream_id, addr);
+			tsu->SubmitTransaction(erase_tr);
+			tsu->Schedule();
+			return;
+		}
 	}
 }

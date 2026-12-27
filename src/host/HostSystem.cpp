@@ -316,6 +316,10 @@ HostSystem::HostSystem(
 					flow_param->Stream_Details.Host_Completion_Check_Mode_,
 					flow_param->Stream_Details.Host_Completion_Check_Delay,
 					flow_param->Stream_Details.Host_Request_Submission_Delay);
+				static_cast<Host_Components::IOFlowTraceBased*>(io_flow)->ConfigureKvTraceFlow(
+					flow_param->Sidecar_File_Path,
+					flow_param->Enable_Batch_Logging,
+					flow_param->Batch_Log_Path);
 
 				this->IO_flows.push_back(io_flow);
 				break;

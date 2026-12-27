@@ -12,6 +12,8 @@
 #include "SSD_Defs.h"
 #include "NVMTransactionFlashRD.h"
 #include "NVMTransactionFlashWR.h"
+#include "UserRequest.h"
+#include <unordered_map>
 
 namespace SSD_Components
 {
@@ -306,6 +308,14 @@ namespace SSD_Components
 		bool isLpaLockedForGc(stream_id_type stream_id, LPA_type lpa) override;
 		bool isMvpnLockedForGc(stream_id_type stream_id, MVPN_type mvpn) override;
 		bool fdpEnabled_;
+		std::unordered_map<UserRequest*, flash_die_ID_type> swa_user_die_;
+		std::unordered_map<UserRequest*, unsigned int> swa_user_page_index_;
+		std::map<std::pair<stream_id_type, LPA_type>, sim_time_type> deferred_trim_lpas_;
+		void registerProactiveZeroCopyIfFullyInvalid(const NVM::FlashMemory::PhysicalPageAddress& page_address);
+		void tryApplyDeferredTrim(stream_id_type stream_id, LPA_type lpa);
+		bool isLargeKvWrite(const UserRequest* ur) const;
+		void applyKvSmallTierChipSelection(NVMTransactionFlashWR* transaction, const NVM::FlashMemory::PhysicalPageAddress& staticAddress);
+		void applyKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction);
 	};
 
 }

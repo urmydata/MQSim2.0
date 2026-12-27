@@ -75,6 +75,20 @@ unsigned int DeviceParameterSet::pSLC_Fold_Low_Watermark_Percent = 40;
 bool DeviceParameterSet::pSLC_Idle_Fold_Enabled = true;
 bool DeviceParameterSet::pSLC_Idle_Fold_Enabled_Seen = false;
 unsigned int DeviceParameterSet::pSLC_Foldback_Reserve_Blocks_Per_Plane = 2;
+bool DeviceParameterSet::Enable_Bimodal_Placement = false;
+unsigned int DeviceParameterSet::SWA_Size_Threshold_Bytes = 524288;
+unsigned int DeviceParameterSet::SWA_RUH_ID = 2;
+unsigned int DeviceParameterSet::Bimodal_Load_Margin = 2;
+std::string DeviceParameterSet::Preconditioning_Layout_File;
+bool DeviceParameterSet::Enable_Persistent_FDP = false;
+bool DeviceParameterSet::Enable_Deferred_TRIM = false;
+bool DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase = false;
+bool DeviceParameterSet::Enable_Batch_Straggler_TSU = false;
+double DeviceParameterSet::Straggler_Completion_Ratio = 0.85;
+unsigned int DeviceParameterSet::Straggler_Remaining_Pages = 2;
+unsigned int DeviceParameterSet::Straggler_Max_Suspend_Count = 2;
+uint64_t DeviceParameterSet::Straggler_Suspend_Threshold_ns = 0;
+unsigned int DeviceParameterSet::Straggler_Max_Consecutive_Promotions = 8;
 unsigned int DeviceParameterSet::ZNS_Stripe_Channels = 1;
 unsigned int DeviceParameterSet::ZNS_Stripe_Chips = 1;
 unsigned int DeviceParameterSet::ZNS_Stripe_Dies = 1;
@@ -724,7 +738,12 @@ void DeviceParameterSet::DeserializeFromXml(rapidxml::xml_node<> *node)
 		"Write_Completion_Coalescing_Min_InFlight", "Write_Completion_Coalescing_Threshold",
 		"ZNS_Blocks_Per_Zone", "ZNS_Max_Active_Resources", "ZNS_Max_Open_Resources",
 		"ZNS_Stripe_Channels", "ZNS_Stripe_Chips", "ZNS_Stripe_Dies", "ZNS_Stripe_Planes",
-		"ZNS_Zone_Append_Size_Limit_KB"
+		"ZNS_Zone_Append_Size_Limit_KB",
+		"Enable_Bimodal_Placement", "SWA_Size_Threshold_Bytes", "SWA_RUH_ID", "Bimodal_Load_Margin",
+		"Preconditioning_Layout_File", "Enable_Persistent_FDP", "Enable_Deferred_TRIM",
+		"Enable_Proactive_ZeroCopy_Erase", "Enable_Batch_Straggler_TSU", "Straggler_Completion_Ratio",
+		"Straggler_Remaining_Pages", "Straggler_Max_Suspend_Count", "Straggler_Suspend_Threshold_ns",
+		"Straggler_Max_Consecutive_Promotions"
 	};
 	Utils::WarnOnDuplicateXmlElements(node, "Device_Parameter_Set", kDeviceScalars);
 	/* N-56.  `Preferred_suspend_erase_time_for_read` is the canonical key: it is the
@@ -827,6 +846,44 @@ void DeviceParameterSet::DeserializeFromXml(rapidxml::xml_node<> *node)
 				ZNS_Max_Active_Resources = (unsigned int)std::stoul(param->value());
 			} else if (strcmp(param->name(), "ZNS_Zone_Append_Size_Limit_KB") == 0) {
 				ZNS_Zone_Append_Size_Limit_KB = (unsigned int)std::stoul(param->value());
+			} else if (strcmp(param->name(), "Enable_Bimodal_Placement") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				Enable_Bimodal_Placement = (val != "FALSE" && val != "0");
+			} else if (strcmp(param->name(), "SWA_Size_Threshold_Bytes") == 0) {
+				SWA_Size_Threshold_Bytes = (unsigned int)std::stoul(param->value());
+			} else if (strcmp(param->name(), "SWA_RUH_ID") == 0) {
+				SWA_RUH_ID = (unsigned int)std::stoul(param->value());
+			} else if (strcmp(param->name(), "Bimodal_Load_Margin") == 0) {
+				Bimodal_Load_Margin = (unsigned int)std::stoul(param->value());
+			} else if (strcmp(param->name(), "Preconditioning_Layout_File") == 0) {
+				Preconditioning_Layout_File = param->value();
+			} else if (strcmp(param->name(), "Enable_Persistent_FDP") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				Enable_Persistent_FDP = (val != "FALSE" && val != "0");
+			} else if (strcmp(param->name(), "Enable_Deferred_TRIM") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				Enable_Deferred_TRIM = (val != "FALSE" && val != "0");
+			} else if (strcmp(param->name(), "Enable_Proactive_ZeroCopy_Erase") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				Enable_Proactive_ZeroCopy_Erase = (val != "FALSE" && val != "0");
+			} else if (strcmp(param->name(), "Enable_Batch_Straggler_TSU") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				Enable_Batch_Straggler_TSU = (val != "FALSE" && val != "0");
+			} else if (strcmp(param->name(), "Straggler_Completion_Ratio") == 0) {
+				Straggler_Completion_Ratio = std::stod(param->value());
+			} else if (strcmp(param->name(), "Straggler_Remaining_Pages") == 0) {
+				Straggler_Remaining_Pages = (unsigned int)std::stoul(param->value());
+			} else if (strcmp(param->name(), "Straggler_Max_Suspend_Count") == 0) {
+				Straggler_Max_Suspend_Count = (unsigned int)std::stoul(param->value());
+			} else if (strcmp(param->name(), "Straggler_Suspend_Threshold_ns") == 0) {
+				Straggler_Suspend_Threshold_ns = (uint64_t)std::stoull(param->value());
+			} else if (strcmp(param->name(), "Straggler_Max_Consecutive_Promotions") == 0) {
+				Straggler_Max_Consecutive_Promotions = (unsigned int)std::stoul(param->value());
 			} else if (strcmp(param->name(), "NVMeFDPMode") == 0) {
 				std::string val = param->value();
 				std::transform(val.begin(), val.end(), val.begin(), ::toupper);

@@ -211,7 +211,8 @@ void IOFlowParameterSet::DeserializeFromXml(rapidxml::xml_node<> *node)
 		"Block_Tokens", "Bytes_Per_Token", "Channel_IDs", "Chip_IDs", "Compute_Interval_Nano_Sec",
 		"Connector_ms_Per_Chunk", "Decode_Base_ms", "Decode_Start_ms", "Decode_ms_Per_1k",
 		"Device_Level_Data_Caching_Mode", "Die_IDs", "Dispatch_Put_us", "Eviction",
-		"FDPPlacementHandle", "FDPReclaimGroupIdentifier", "Fetches_Out", "File_Path",
+		"FDPPlacementHandle", "FDPReclaimGroupIdentifier", "Fetches_Out", "File_Path", "Sidecar_File_Path",
+		"Enable_Batch_Logging", "Batch_Log_Path",
 		"First_Wave_Start_Nano_Sec", "Force_Output_Tokens", "Fs_Model",
 		"Generated_Aligned_Addresses", "Gpu_Cache_Experts", "Gpu_Cache_Per_Layer", "Gpu_KV_Tokens",
 		"Gpu_Policy", "Gpu_Sched", "Gpu_Tier_Tokens", "Host_Cache_Experts",
@@ -587,6 +588,13 @@ void IOFlowParameterSetTraceBased::SerializeToXml(Utils::XmlWriter& xmlwriter)
 	}
 	xmlwriter.WriteAttributeString(attr, val);
 
+	attr = "Sidecar_File_Path";
+	xmlwriter.WriteAttributeString(attr, Sidecar_File_Path);
+	attr = "Enable_Batch_Logging";
+	xmlwriter.WriteAttributeString(attr, Enable_Batch_Logging ? "true" : "false");
+	attr = "Batch_Log_Path";
+	xmlwriter.WriteAttributeString(attr, Batch_Log_Path);
+
 	xmlwriter.WriteCloseTag();
 }
 
@@ -604,6 +612,14 @@ void IOFlowParameterSetTraceBased::DeserializeFromXml(rapidxml::xml_node<> *node
 				Percentage_To_Be_Executed = std::stoi(val);
 			} else if (strcmp(param->name(), "File_Path") == 0) {
 				File_Path = param->value();
+			} else if (strcmp(param->name(), "Sidecar_File_Path") == 0) {
+				Sidecar_File_Path = param->value();
+			} else if (strcmp(param->name(), "Enable_Batch_Logging") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				Enable_Batch_Logging = (val != "FALSE" && val != "0");
+			} else if (strcmp(param->name(), "Batch_Log_Path") == 0) {
+				Batch_Log_Path = param->value();
 			} else if (strcmp(param->name(), "Time_Unit") == 0) {
 				std::string val = param->value();
 				std::transform(val.begin(), val.end(), val.begin(), ::toupper);

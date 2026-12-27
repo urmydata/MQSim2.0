@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<MQSim_IO_Scenarios>
+	<IO_Scenario>
+		<IO_Flow_Parameter_Set_Trace_Based>
+			<Priority_Class>HIGH</Priority_Class>
+			<Stream_Details>
+				<Device_Level_Data_Caching_Mode>TURNED_OFF</Device_Level_Data_Caching_Mode>
+				<Channel_IDs>0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15</Channel_IDs>
+				<Chip_IDs>0,1</Chip_IDs>
+				<Die_IDs>0,1</Die_IDs>
+				<Plane_IDs>0,1,2,3</Plane_IDs>
+				<Initial_Occupancy_Percentage>{{INITIAL_OCCUPANCY_PERCENTAGE}}</Initial_Occupancy_Percentage>
+				<Host_Completion_Check_Mode>INTERRUPT</Host_Completion_Check_Mode>
+				<Host_Completion_Check_Delay>3000</Host_Completion_Check_Delay>
+				<Host_Request_Submission_Delay>1000</Host_Request_Submission_Delay>
+			</Stream_Details>
+			<File_Path>{{TRACE_FILE}}</File_Path>
+			<Sidecar_File_Path>{{SIDECAR_FILE}}</Sidecar_File_Path>
+			<Enable_Batch_Logging>true</Enable_Batch_Logging>
+			<Batch_Log_Path>{{BATCH_LOG_PREFIX}}</Batch_Log_Path>
+			<Percentage_To_Be_Executed>100</Percentage_To_Be_Executed>
+			<Relay_Count>1</Relay_Count>
+			<Time_Unit>NANOSECOND</Time_Unit>
+			<FDPReclaimGroupIdentifier>0</FDPReclaimGroupIdentifier>
+			<FDPPlacementHandle>0</FDPPlacementHandle>
+		</IO_Flow_Parameter_Set_Trace_Based>
+	</IO_Scenario>
+</MQSim_IO_Scenarios>

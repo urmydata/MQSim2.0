@@ -42,3 +42,6 @@ __pycache__/
 # tests/build/update_example_reference.py --confirm tool ever copies
 # from here into a committed path. Untracked and disposable by design.
 examples/*/_regenerated/
+
+# KV SSD Phase-1 generated traces and MQSim run outputs (scripts under experiments/kv_ssd/).
+/experiments/kv_ssd/generated/

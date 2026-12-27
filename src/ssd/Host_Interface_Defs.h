@@ -122,6 +122,9 @@ struct SubmissionQueueEntry
 	uint64_t PRP_entry_1;
 	uint64_t PRP_entry_2;
 	uint32_t Command_specific[6];
+	uint64_t KvBatchId = 0;
+	uint8_t KvSizeClass = 2;
+	uint8_t KvHintPresent = 0;
 };
 
 #endif // !NVME_DEFINISIONS_H

@@ -40,6 +40,7 @@ public:
 
 	void Schedule() override;
 	unsigned int GetTotalUserQueueDepthInSectors() const override;
+	unsigned int GetChipQueueLoad(flash_channel_ID_type channel, flash_chip_ID_type chip) const override;
 	bool HasOutstandingTransactions() const override;
 
 	void StartSimulation() override;

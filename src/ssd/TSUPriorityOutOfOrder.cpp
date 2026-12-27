@@ -127,10 +127,26 @@ TSUPriorityOutOfOrder::~TSUPriorityOutOfOrder()
 
 void TSUPriorityOutOfOrder::StartSimulation()
 {
+	ConfigureKvSchedulingFromParameters();
 }
 
 void TSUPriorityOutOfOrder::ValidateSimulationConfig()
 {
+}
+
+unsigned int TSUPriorityOutOfOrder::GetChipQueueLoad(flash_channel_ID_type channel, flash_chip_ID_type chip) const
+{
+	unsigned int load = 0;
+	for (unsigned int p = 0; p < IOFlowPriorityClass::NUMBER_OF_PRIORITY_LEVELS; p++) {
+		load += static_cast<unsigned int>(UserReadTRQueue[channel][chip][p].size());
+		load += static_cast<unsigned int>(UserWriteTRQueue[channel][chip][p].size());
+	}
+	load += static_cast<unsigned int>(GCReadTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(GCWriteTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(GCEraseTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(MappingReadTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(MappingWriteTRQueue[channel][chip].size());
+	return load;
 }
 
 unsigned int TSUPriorityOutOfOrder::GetTotalUserQueueDepthInSectors() const
@@ -491,12 +507,28 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
         {
             return false;
         }
-        if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < writeReasonableSuspensionTimeForRead)
         {
-            return false;
+            const sim_time_type threshold = EffectiveReadSuspendThreshold(*sourceQueue1->begin(), writeReasonableSuspensionTimeForRead);
+            if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < threshold)
+            {
+                return false;
+            }
         }
         if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
         	return false;
+        }
+        if (batch_straggler_enabled_) {
+            ChipDieKey key{chip->ChannelID, chip->ChipID, (*sourceQueue1->begin())->address.DieID};
+            if (active_command_suspend_count_[key] >= straggler_max_suspend_count_) {
+                if (kv_device_stats_ != nullptr) {
+                    kv_device_stats_->KV_Straggler_Suspend_Capped++;
+                }
+                return false;
+            }
+            active_command_suspend_count_[key]++;
+            if (kv_device_stats_ != nullptr) {
+                kv_device_stats_->KV_Straggler_Suspend_Issued++;
+            }
         }
         suspensionRequired = true;
         break;
@@ -505,12 +537,28 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
         {
             return false;
         }
-        if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < eraseReasonableSuspensionTimeForRead)
         {
-            return false;
+            const sim_time_type threshold = EffectiveReadSuspendThreshold(*sourceQueue1->begin(), eraseReasonableSuspensionTimeForRead);
+            if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < threshold)
+            {
+                return false;
+            }
         }
         if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
         	return false;
+        }
+        if (batch_straggler_enabled_) {
+            ChipDieKey key{chip->ChannelID, chip->ChipID, (*sourceQueue1->begin())->address.DieID};
+            if (active_command_suspend_count_[key] >= straggler_max_suspend_count_) {
+                if (kv_device_stats_ != nullptr) {
+                    kv_device_stats_->KV_Straggler_Suspend_Capped++;
+                }
+                return false;
+            }
+            active_command_suspend_count_[key]++;
+            if (kv_device_stats_ != nullptr) {
+                kv_device_stats_->KV_Straggler_Suspend_Issued++;
+            }
         }
         suspensionRequired = true;
         break;

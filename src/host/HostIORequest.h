@@ -6,6 +6,7 @@
 #include "../sim/Sim_Defs.h"
 #include "../communication/CommunicationDefinitions.h"
 #include "../ssd/SSD_Defs.h"
+#include "../ssd/KvWorkloadHints.h"
 
 namespace Host_Components
 {
@@ -74,6 +75,9 @@ namespace Host_Components
 		uint16_t IO_queue_info;
 		uint16_t Source_flow_id;//Only used in SATA host interface
 		PlacementIdentifierType Placement_Identifier;
+		uint64_t kvBatchId = 0;
+		SSD_Components::KvSizeClass kvSizeClass = SSD_Components::KvSizeClass::OTHER;
+		bool kvHintPresent = false;
 	};
 }
 

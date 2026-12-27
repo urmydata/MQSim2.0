@@ -54,6 +54,8 @@ namespace SSD_Components
 		{
 			return caching_mode_per_input_stream[stream_id];
 		}
+		void NotifyKvUserRequestArrived(UserRequest* request);
+		void NotifyKvUserRequestCompleted(UserRequest* request);
 	protected:
 		HostInterfaceBase* host_interface;
 		NVMFirmware* nvm_firmware;

@@ -185,6 +185,7 @@ namespace SSD_Components
 		virtual void NotifyUserRequestServiced(UserRequest* request) { if (input_stream_manager) input_stream_manager->HandleServicedRequest(request); }
 		virtual void NotifyFreeSlotAvailableInCache(stream_id_type streamId) { HandleFreeSlotAvailableInCache(streamId); }
 		bool HasDeviceLevelCacheManager() const { return cache != nullptr; }
+		DataCacheManagerBase* GetDataCacheManager() { return cache; }
 		void SetSplitFtlBackend(bool enabled) { splitFtlBackend_ = enabled; }
 		bool IsSplitFtlBackend() const { return splitFtlBackend_; }
 		void SetSplitFtlStarCompletionRouting(bool enabled) { splitFtlStarCompletionRouting_ = enabled; }
