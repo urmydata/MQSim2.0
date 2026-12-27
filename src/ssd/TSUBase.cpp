@@ -798,10 +798,14 @@ namespace SSD_Components
 	bool TSUBase::IsStragglerRead(const NVMTransactionFlash* tr) const
 	{
 		if (!batch_straggler_enabled_ || tr == nullptr || tr->type != Transaction_Type::READ
-			|| tr->source != Transaction_Source_Type::USERIO || tr->userIORequest == nullptr) {
+			|| tr->source != Transaction_Source_Type::USERIO) {
 			return false;
 		}
-		const BatchProgressTracker* b = batch_registry_.Find(tr->userIORequest->kvBatchId);
+		const uint64_t batch_id = tr->userIORequest != nullptr ? tr->userIORequest->kvBatchId : tr->kvBatchId;
+		if (batch_id == 0) {
+			return false;
+		}
+		const BatchProgressTracker* b = batch_registry_.Find(batch_id);
 		if (b == nullptr || b->arrivedReadPages == 0) {
 			return false;
 		}
