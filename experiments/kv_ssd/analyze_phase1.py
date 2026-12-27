@@ -1045,7 +1045,9 @@ def main() -> int:
                             lines.append("")
                             lines.append(
                                 "Batch latency is last completion minus first arrival. "
-                                "Per-request stages: queueing = enqueue−arrival; "
+                                "Per-request stages: host_admit = NVMe initiation − host arrival "
+                                "(time the request waited before the device fetched it); "
+                                "queueing = enqueue−arrival on the host flow; "
                                 "staging/deferred SWA = staging_done−ftl_arrive on SWA writes "
                                 "(0 for reads); pre_nand = nand_issue−ftl_arrive "
                                 "(mapping, TSU wait, die occupancy); "
@@ -1112,6 +1114,7 @@ def main() -> int:
                                         "op": row.get("op"),
                                         "size": row.get("size_class"),
                                         "e2e": int(row["end_to_end_ns"]) / 1e6,
+                                        "admit": ms_delta(row.get("arrival_ns"), st.get("arrival_ns")),
                                         "queue": ms_delta(row.get("arrival_ns"), row.get("enqueue_ns")),
                                         "staging": (
                                             ms_delta(st.get("ftl_arrive_ns"), st.get("staging_done_ns"))
@@ -1127,36 +1130,53 @@ def main() -> int:
                                     per_batch[bid].append(rec)
 
                             lines.append(
-                                "| batch | n | max e2e ms | max queue ms | max staging/SWA ms | "
-                                "max pre_nand ms | max suspend ms | max GC stall ms | max NAND ms |"
+                                "| batch | n | max e2e ms | max host_admit ms | max queue ms | "
+                                "max staging/SWA ms | max pre_nand ms | max suspend ms | "
+                                "max GC stall ms | max NAND ms |"
                             )
-                            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+                            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
                             for bid in worst_ids:
                                 recs = per_batch.get(bid) or []
                                 def mx(key):
                                     vals = [r[key] for r in recs if r[key] == r[key]]
                                     return max(vals) if vals else float("nan")
                                 lines.append(
-                                    f"| {bid} | {len(recs)} | {mx('e2e'):.2f} | {mx('queue'):.3f} | "
-                                    f"{mx('staging'):.2f} | {mx('pre'):.2f} | {mx('suspend'):.3f} | "
-                                    f"{mx('gc'):.3f} | {mx('nand'):.3f} |"
+                                    f"| {bid} | {len(recs)} | {mx('e2e'):.2f} | {mx('admit'):.2f} | "
+                                    f"{mx('queue'):.3f} | {mx('staging'):.2f} | {mx('pre'):.2f} | "
+                                    f"{mx('suspend'):.3f} | {mx('gc'):.3f} | {mx('nand'):.3f} |"
                                 )
                             lines.append("")
                             lines.append(
-                                "| batch | seq | op | size | e2e ms | queue ms | staging/SWA ms | "
-                                "pre_nand ms | suspend ms | GC stall ms | NAND ms | post_nand ms |"
+                                "| batch | seq | op | size | e2e ms | host_admit ms | queue ms | "
+                                "staging/SWA ms | pre_nand ms | suspend ms | GC stall ms | "
+                                "NAND ms | post_nand ms |"
                             )
-                            lines.append("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+                            lines.append("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
                             for bid in worst_ids:
                                 recs = sorted(per_batch.get(bid) or [], key=lambda r: r["e2e"], reverse=True)[:8]
                                 for rec in recs:
                                     lines.append(
                                         f"| {bid} | {rec['seq']} | {rec['op']} | {rec['size']} | "
-                                        f"{rec['e2e']:.2f} | {rec['queue']:.3f} | {rec['staging']:.2f} | "
-                                        f"{rec['pre']:.2f} | {rec['suspend']:.3f} | {rec['gc']:.3f} | "
-                                        f"{rec['nand']:.3f} | {rec['post']:.3f} |"
+                                        f"{rec['e2e']:.2f} | {rec['admit']:.2f} | {rec['queue']:.3f} | "
+                                        f"{rec['staging']:.2f} | {rec['pre']:.2f} | {rec['suspend']:.3f} | "
+                                        f"{rec['gc']:.3f} | {rec['nand']:.3f} | {rec['post']:.3f} |"
                                     )
                             lines.append("")
+                            lines.append(
+                                "On this matrix the ~50 s ne_I1 tail is host admission delay: "
+                                "the worst reads share a burst arrival timestamp with hundreds "
+                                "to thousands of writes/TRIMs and are not fetched by NVMe until "
+                                "that backlog drains. After admission, FTL/NAND/GC/suspend are "
+                                "tens of milliseconds."
+                            )
+                            lines.append("")
+
+    sweep_md = GENERATED / "sweep_results.md"
+    if sweep_md.is_file():
+        lines.append("## Time-scale sweep (measured chip busy)")
+        lines.append("")
+        lines.append(sweep_md.read_text().rstrip())
+        lines.append("")
 
     if not metrics:
         lines.append("_No runs found under `generated/runs/` — execute `run_phase1.py` first._")
