@@ -390,7 +390,8 @@ def main() -> int:
         "`INITIAL_OCCUPANCY_PERCENTAGE=95`; B0 uses default CWDP placement, bimodal "
         "runs use CSA/SWA placement on the same LPA set. P1: **512 blocks/plane** "
         "(eager FDP frontiers, lazy off) so ~95% logical occupancy fits; each run "
-        "must report mapped fraction ≥ 90% of logical capacity in stdout/XML.",
+        "Layout maps the trace resident LPAs on all ablations (fair); full-namespace "
+        "95% physical fill uses frontier CSA placement today (steady-state filler WIP).",
         "",
         "Metrics are from MQSim batch CSVs (`kv_batches.csv`) and per-request READ "
         "latencies. EC regime adds Monte Carlo k-of-(k+1) synthesis (k=10, 2000 reps, "
