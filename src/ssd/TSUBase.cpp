@@ -200,9 +200,9 @@ namespace SSD_Components
 		// pageEncounterOrder's own vector is ever iterated below; dieToPageToTr
 		// remains lookup-only.
 		using PageToTr = std::vector<NVMTransactionFlash*>;
-		std::unordered_map<flash_die_ID_type, std::unordered_map<flash_page_ID_type, PageToTr>> dieToPageToTr;
+		std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, PageToTr>, ChipDieKeyHash> dieToPageToTr;
 		std::unordered_map<NVMTransactionFlash*, Flash_Transaction_Queue*> transactionOwnerQueue;
-		std::unordered_map<flash_die_ID_type, std::vector<flash_page_ID_type>> pageEncounterOrder;
+		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash> pageEncounterOrder;
 
 		auto indexQueue = [this, &dieToPageToTr, &transactionOwnerQueue, &pageEncounterOrder](Flash_Transaction_Queue* q) {
 			if (q == nullptr) return;
@@ -213,9 +213,10 @@ namespace SSD_Components
 					throw std::logic_error("A flash transaction is present in more than one scheduling queue");
 				}
 				transactionOwnerQueue.emplace(tr, q);
-				auto& pageMap = dieToPageToTr[tr->address.DieID];
+				const ChipDieKey chipDie{tr->address.ChannelID, tr->address.ChipID, tr->address.DieID};
+				auto& pageMap = dieToPageToTr[chipDie];
 				if (pageMap.find(tr->address.PageID) == pageMap.end()) {
-					pageEncounterOrder[tr->address.DieID].push_back(tr->address.PageID);
+					pageEncounterOrder[chipDie].push_back(tr->address.PageID);
 				}
 				pageMap[tr->address.PageID].push_back(tr);
 			}
@@ -236,11 +237,12 @@ namespace SSD_Components
 		for (unsigned int i = 0; i < die_no_per_chip; i++)
 		{
 			flash_die_ID_type tryDie = static_cast<flash_die_ID_type>((startDie + i) % die_no_per_chip);
-			auto dieIt = dieToPageToTr.find(tryDie);
+			const ChipDieKey tryKey{targetChannel, targetChipID, tryDie};
+			auto dieIt = dieToPageToTr.find(tryKey);
 			if (dieIt == dieToPageToTr.end())
 				continue;
 
-			auto orderIt = pageEncounterOrder.find(tryDie);
+			auto orderIt = pageEncounterOrder.find(tryKey);
 			if (orderIt == pageEncounterOrder.end()) {
 				throw std::logic_error("TSUBase::issueCommandToChip: a die present in dieToPageToTr has no "
 					"corresponding pageEncounterOrder entry -- these two containers must always be populated "
@@ -281,6 +283,15 @@ namespace SSD_Components
 					}
 				}
 				if (dispatch_slots.empty()) continue;
+
+				if (transactionType == Transaction_Type::READ && batch_straggler_enabled_) {
+					for (NVMTransactionFlash* tr : dispatch_slots) {
+						if (!IsStragglerRead(tr)) {
+							straggler_consecutive_promotions_[tryKey] = 0;
+							break;
+						}
+					}
+				}
 
 				for (NVMTransactionFlash* tr : dispatch_slots)
 				{
@@ -798,21 +809,22 @@ namespace SSD_Components
 		return ratio >= straggler_completion_ratio_ || remaining <= straggler_remaining_pages_;
 	}
 
-	void TSUBase::PromoteStragglerPages(flash_die_ID_type die,
-		std::unordered_map<flash_die_ID_type, std::vector<flash_page_ID_type>>& pageEncounterOrder,
-		const std::unordered_map<flash_die_ID_type, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>>& dieToPageToTr)
+	void TSUBase::PromoteStragglerPages(const ChipDieKey& chipDie,
+		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,
+		const std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>, ChipDieKeyHash>& dieToPageToTr)
 	{
-		auto orderIt = pageEncounterOrder.find(die);
-		auto dieIt = dieToPageToTr.find(die);
+		auto orderIt = pageEncounterOrder.find(chipDie);
+		auto dieIt = dieToPageToTr.find(chipDie);
 		if (orderIt == pageEncounterOrder.end() || dieIt == dieToPageToTr.end()) {
 			return;
 		}
 		std::vector<flash_page_ID_type>& order = orderIt->second;
 		if (batch_straggler_enabled_
-			&& straggler_consecutive_promotions_[die] >= straggler_max_consecutive_promotions_) {
+			&& straggler_consecutive_promotions_[chipDie] >= straggler_max_consecutive_promotions_) {
 			if (kv_device_stats_ != nullptr) {
 				kv_device_stats_->KV_Straggler_Starvation_Cap_Hits++;
 			}
+			straggler_consecutive_promotions_[chipDie] = 0;
 			return;
 		}
 		const std::vector<flash_page_ID_type> before = order;
@@ -831,7 +843,7 @@ namespace SSD_Components
 		if (order == before) {
 			return;
 		}
-		straggler_consecutive_promotions_[die]++;
+		straggler_consecutive_promotions_[chipDie]++;
 		if (kv_device_stats_ != nullptr) {
 			kv_device_stats_->KV_Straggler_Page_Promotions++;
 		}

@@ -276,13 +276,13 @@ protected:
 	unsigned int straggler_max_suspend_count_ = 2;
 	sim_time_type straggler_suspend_threshold_ns_ = 0;
 	unsigned int straggler_max_consecutive_promotions_ = 8;
-	std::unordered_map<flash_die_ID_type, unsigned int> straggler_consecutive_promotions_;
+	std::unordered_map<ChipDieKey, unsigned int, ChipDieKeyHash> straggler_consecutive_promotions_;
 	std::unordered_map<ChipDieKey, unsigned int, ChipDieKeyHash> active_command_suspend_count_;
 	DeviceStats* kv_device_stats_ = nullptr;
 	bool IsStragglerRead(const NVMTransactionFlash* tr) const;
-	void PromoteStragglerPages(flash_die_ID_type die,
-		std::unordered_map<flash_die_ID_type, std::vector<flash_page_ID_type>>& pageEncounterOrder,
-		const std::unordered_map<flash_die_ID_type, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>>& dieToPageToTr);
+	void PromoteStragglerPages(const ChipDieKey& chipDie,
+		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,
+		const std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>, ChipDieKeyHash>& dieToPageToTr);
 	sim_time_type EffectiveReadSuspendThreshold(const NVMTransactionFlash* frontTr, sim_time_type defaultThreshold) const;
 	sim_time_type oneShotBufferTimeout;
 	std::unordered_map<WordlineBufferKey, std::vector<BufferedWriteEntry>, WordlineBufferKeyHash> wordlineWriteBuffers;

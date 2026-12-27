@@ -119,10 +119,6 @@ namespace SSD_Components
 			PRINT_ERROR("Preconditioning layout file produced zero LPAs: " << layout_path)
 		}
 
-		if (DeviceParameterSet::Enable_Bimodal_Placement && lpa_union_out.empty()) {
-			PRINT_ERROR("Enable_Bimodal_Placement requires Preconditioning_Layout_File (Bob §2.5).")
-		}
-
 		const LPA_type capacity = address_mapping_unit->GetAvailableLogicalPageNo(stream_id);
 		const double occupancy = static_cast<double>(lpa_union_out.size())
 			/ static_cast<double>(capacity > 0 ? capacity : 1);
@@ -144,12 +140,7 @@ namespace SSD_Components
 				csa_lpa_to_ruh[lpa] = ruh;
 			}
 		}
-		if (DeviceParameterSet::Enable_Bimodal_Placement && !swa_rows.empty()) {
-			const FDPPlacementIdentifierType swa_placement(0, swa_ruh);
-			for (SwaRow& row : swa_rows) {
-				page_level->AllocateKvSwSuperpagePreconditioning(stream_id, row.lpas, swa_placement);
-			}
-		} else {
+		if (!DeviceParameterSet::Enable_Bimodal_Placement || swa_rows.empty()) {
 			for (SwaRow& row : swa_rows) {
 				for (const auto& [lpa, status] : row.lpas) {
 					all_csa_lpas[lpa] = status;
@@ -158,14 +149,23 @@ namespace SSD_Components
 			}
 		}
 		if (!all_csa_lpas.empty()) {
+			std::map<LPA_type, page_status_type> lpa_list(all_csa_lpas);
 			const FDPPlacementIdentifierType shared_placement(0, 0);
 			address_mapping_unit->AllocateAddressPreconditioning(
 				stream_id,
-				all_csa_lpas,
+				lpa_list,
 				steadystate,
 				shared_placement,
 				preconditioning_seed++);
 			page_level->AnnotateLayoutFdpRuh(stream_id, csa_lpa_to_ruh);
+			page_level->StampLayoutPhysicalRuhFromGmt(stream_id, csa_lpa_to_ruh);
+		}
+
+		if (DeviceParameterSet::Enable_Bimodal_Placement && !swa_rows.empty()) {
+			const FDPPlacementIdentifierType swa_placement(0, swa_ruh);
+			for (SwaRow& row : swa_rows) {
+				page_level->AllocateKvSwSuperpagePreconditioning(stream_id, row.lpas, swa_placement);
+			}
 		}
 
 		mapped_pages_out = address_mapping_unit->VerifyPreconditionedState(

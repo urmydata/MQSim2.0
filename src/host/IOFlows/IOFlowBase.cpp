@@ -598,7 +598,7 @@ IOFlowBase::IOFlowBase(
 	
 	SubmissionQueueEntry* IOFlowBase::NVMeReadSqe(uint64_t address)
 	{
-		SubmissionQueueEntry* sqe = new SubmissionQueueEntry;
+		SubmissionQueueEntry* sqe = new SubmissionQueueEntry();
 		HostIORequest* request = request_queue_in_memory[(uint16_t)((address - nvme_queue_pair.Submission_queue_memory_base_address) / sizeof(SubmissionQueueEntry))];
 		
 		if (request == nullptr) {

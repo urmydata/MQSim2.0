@@ -309,6 +309,44 @@ namespace SSD_Components
      * immediately without re-examining anything -- re-running validateFDPInfo
      * on an ALREADY-resolved DEFAULT_RUH_ value with already_resolved=false
      * would incorrectly reject it as if a host had explicitly named RUH 10. */
+    void FlashBlockManagerFDP::AllocateDataFrontierPagePreconditioning(
+        stream_id_type streamId,
+        NVM::FlashMemory::PhysicalPageAddress& page_address,
+        const FDPPlacementIdentifierType& placement)
+    {
+        validateFDPInfo(Transaction_Source_Type::USERIO, placement.reclaimGroupIdentifier, placement.placementHandle);
+        const int ruh = placement.placementHandle == FDPPlacementIdentifierType::INVALID_VALUE
+            ? static_cast<int>(DEFAULT_RUH_) : static_cast<int>(placement.placementHandle);
+        const int rgi = placement.reclaimGroupIdentifier == FDPPlacementIdentifierType::INVALID_VALUE
+            ? static_cast<int>(DEFAULT_RGI_) : static_cast<int>(placement.reclaimGroupIdentifier);
+        const int id = managementId(streamId, rgi, ruh);
+
+        PlaneBookKeepingType* plane_record =
+            &plane_manager[page_address.ChannelID][page_address.ChipID][page_address.DieID][page_address.PlaneID];
+        ensureDataWriteFrontier(plane_record, id, streamId, static_cast<uint16_t>(rgi), static_cast<uint16_t>(ruh));
+        plane_record->Valid_pages_count++;
+        plane_record->Free_pages_count--;
+        page_address.BlockID = plane_record->Data_wf[id]->BlockID;
+        page_address.PageID = plane_record->Data_wf[id]->Current_page_write_index++;
+        programTransactionIssued(page_address);
+
+        if (plane_record->Data_wf[id]->Current_page_write_index == pagesPerBlock) {
+            plane_record->Data_wf[id] = plane_record->getAFreeBlock(false);
+            plane_record->Data_wf[id]->Stream_id = streamId;
+            plane_record->Data_wf[id]->reclaimGroupId = static_cast<uint16_t>(rgi);
+            plane_record->Data_wf[id]->reclaimUnitId = static_cast<uint16_t>(ruh);
+            gc_and_wl_unit->CheckGcRequired(plane_record->getFreeBlockPoolSize(), page_address);
+        }
+
+        if (plane_record->Data_wf[id]->Current_page_write_index >= pagesPerBlock) {
+            PRINT_ERROR("Free block allocation failed for Channel " << page_address.ChannelID
+                << " Chip " << page_address.ChipID
+                << " Die " << page_address.DieID
+                << " Plane " << page_address.PlaneID);
+        }
+        plane_record->checkBookkeepingCorrectness(page_address);
+    }
+
     void FlashBlockManagerFDP::InvalidateDataFrontierPageForSwaPadding(
         stream_id_type streamId,
         uint16_t ruh,

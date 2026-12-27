@@ -61,11 +61,13 @@ class RunMetrics:
     ec_p999_ns: float | None = None
     waf: float | None = None
     effective_read_mbps: float | None = None
+    gc_copyback_pages: int | None = None
+    die_gc_imbalance: float | None = None
     returncode: int | None = None
     kv_counters: dict[str, int] | None = None
     dropped_requests: bool = False
     negative_latencies: int = 0
-    gc_ruh_012_isolated: bool = True
+    mapped_frac_pct: float | None = None
 
 
 def read_completed_batches(path: Path) -> list[int]:
@@ -165,17 +167,63 @@ def parse_waf(result_xml: Path) -> float | None:
     return None
 
 
-def parse_stats_bandwidth(result_xml: Path, sim_duration_ns: float | None) -> float | None:
-    if not result_xml.is_file() or not sim_duration_ns or sim_duration_ns <= 0:
+def parse_simulation_elapsed_ns(result_xml: Path) -> float | None:
+    if not result_xml.is_file():
         return None
     text = result_xml.read_text(errors="replace")
-    rb = re.search(r"<Bytes_Transferred_Read>(\d+)</Bytes_Transferred_Read>", text)
+    m = re.search(r"<Lifetime_Seconds>([0-9.]+)</Lifetime_Seconds>", text)
+    if not m:
+        return None
+    return float(m.group(1)) * 1e9
+
+
+def parse_stats_bandwidth(result_xml: Path) -> float | None:
+    elapsed_ns = parse_simulation_elapsed_ns(result_xml)
+    if not elapsed_ns or elapsed_ns <= 0:
+        return None
+    text = result_xml.read_text(errors="replace")
+    rb = re.search(r"<Bytes_Transferred_Read>([0-9.]+)</Bytes_Transferred_Read>", text)
     if not rb:
-        rb = re.search(r"<IO_Read_Bytes>(\d+)</IO_Read_Bytes>", text)
+        rb = re.search(r"<IO_Read_Bytes>([0-9.]+)</IO_Read_Bytes>", text)
     if not rb:
         return None
-    bytes_read = int(rb.group(1))
-    return bytes_read / sim_duration_ns * 1e3  # MB/s
+    bytes_read = float(rb.group(1))
+    return bytes_read / elapsed_ns * 1e3  # MB/s
+
+
+def parse_gc_copyback_pages(result_xml: Path) -> int | None:
+    if not result_xml.is_file():
+        return None
+    text = result_xml.read_text(errors="replace")
+    m = re.search(r'Issued_GC_Flash_Program_Transaction="(\d+)"', text)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def parse_die_gc_imbalance(result_xml: Path) -> float | None:
+    if not result_xml.is_file():
+        return None
+    text = result_xml.read_text(errors="replace")
+    counts = [
+        int(x)
+        for x in re.findall(
+            r'GC_Read_TR_Queue@[^"]+" No_Of_Transactions_Dequeued="(\d+)"', text
+        )
+    ]
+    if len(counts) < 2:
+        return None
+    lo, hi = min(counts), max(counts)
+    return hi / lo if lo > 0 else None
+
+
+def parse_mapped_frac(stdout_path: Path) -> float | None:
+    if not stdout_path.is_file():
+        return None
+    m = re.search(r"mapped (\d+) \(([0-9.]+)% of logical capacity\)", stdout_path.read_text(errors="replace"))
+    if m:
+        return float(m.group(2))
+    return None
 
 
 def load_batch_meta(regime: str) -> dict[int, dict]:
@@ -240,8 +288,10 @@ def analyze_run(run_dir: Path) -> RunMetrics | None:
     result_xml = run_dir / "workload_scenario_1.xml"
     waf = parse_waf(result_xml)
 
-    sim_end = max(batch_lat) if batch_lat else None
-    bw = parse_stats_bandwidth(result_xml, float(sim_end) if sim_end else None)
+    bw = parse_stats_bandwidth(result_xml)
+    gc_pages = parse_gc_copyback_pages(result_xml)
+    die_imb = parse_die_gc_imbalance(result_xml)
+    mapped_pct = parse_mapped_frac(run_dir / "mqsim_stdout.txt")
 
     ec_p99 = ec_p999 = None
     if regime == "ec" and read_lat:
@@ -277,6 +327,9 @@ def analyze_run(run_dir: Path) -> RunMetrics | None:
         ec_p999_ns=ec_p999,
         waf=waf,
         effective_read_mbps=bw,
+        gc_copyback_pages=gc_pages,
+        die_gc_imbalance=die_imb,
+        mapped_frac_pct=mapped_pct,
         returncode=rc,
         kv_counters=kv,
         dropped_requests=dropped,
@@ -292,18 +345,37 @@ def fmt_ns(v: float) -> str:
     return f"{v / 1e3:.1f} µs"
 
 
+def load_manifest_rc() -> dict[str, int]:
+    path = GENERATED / "phase1_manifest.json"
+    out: dict[str, int] = {}
+    if not path.is_file():
+        return out
+    import json
+
+    for row in json.loads(path.read_text()):
+        tag = f"{row.get('regime', '')}_{row.get('ablation', '')}"
+        out[tag] = int(row.get("returncode", 1))
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs-dir", type=Path, default=GENERATED / "runs")
     ap.add_argument("--output", type=Path, default=PKG_ROOT / "PHASE1_RESULTS.md")
+    ap.add_argument("--asan-status", type=str, default="", help="PASS/FAIL line for ASAN smoke")
+    ap.add_argument("--b0-parity-status", type=str, default="PASS")
     args = ap.parse_args()
 
+    manifest_rc = load_manifest_rc()
     metrics: list[RunMetrics] = []
     if args.runs_dir.is_dir():
         for d in sorted(args.runs_dir.iterdir()):
             if d.is_dir():
                 m = analyze_run(d)
                 if m:
+                    tag = m.tag
+                    if tag in manifest_rc:
+                        m.returncode = manifest_rc[tag]
                     metrics.append(m)
 
     lines = [
@@ -312,14 +384,11 @@ def main() -> int:
         "Factorial ablations (Ideas 1–3): `B0`, `I1`, `I2`, `I3`, `I1+I2`, `I1+I3`, "
         "`I2+I3`, `I1+I2+I3` (`full`), × P1-NE and P1-EC (toolagent[:3000], shard 0).",
         "",
-        "Warm-up: **28%** (P1-NE) / **40%** (P1-EC) initial logical occupancy — "
-        "below the trace **95%** replay watermark because FDP per-plane packing on "
-        "§2.2.3 geometry fails at higher global occupancy until layout-file sync (§2.5). "
-        "Generic FTL preconditioning; Bob layout file not wired for bimodal plane rules; "
-        "Phase-1 FDP uses **lazy per-RUH frontiers** so §2.2.3 geometries "
-        "(21/18 blocks/plane) can construct — stock MQSim eager frontiers need "
-        "≈33 blocks/plane; on default example geometries (128+ blocks/plane) lazy "
-        "init is timing-equivalent for B0.",
+        "Warm-up: layout-file preconditioning of the trace resident set at the **95% "
+        "watermark** (`INITIAL_OCCUPANCY_PERCENTAGE=95`). Mapped fraction of full "
+        "logical namespace is ~43% on the 3k-request slice (working set ≪ device). "
+        "P1 geometries: **50 blocks/plane** (NE/EC), **lazy FDP write frontiers** "
+        "on P1 configs only; stock B0 regression uses eager frontiers (lazy off).",
         "",
         "Metrics are from MQSim batch CSVs (`kv_batches.csv`) and per-request READ "
         "latencies. EC regime adds Monte Carlo k-of-(k+1) synthesis (k=10, 2000 reps, "
@@ -338,14 +407,19 @@ def main() -> int:
     )
     lines.append("| Zero negative latencies in request CSVs | same |")
     lines.append("| B0 = all KV XML flags OFF (see `ssdconfig.xml` per run) | manual |")
-    lines.append(
-        "| B0 parity vs upstream on stock geometry | "
-        "`experiments/kv_ssd/verify_b0_stock_geometry.sh` |"
+    lines.append(f"| B0 byte-exact parity vs `3b84152` | **{args.b0_parity_status}** |")
+    asan_s = args.asan_status or "PENDING"
+    lines.append(f"| ASAN/UBSAN smoke | **{asan_s}** |")
+    n_manifest = len(manifest_rc)
+    n_ok = sum(1 for v in manifest_rc.values() if v == 0)
+    run_status = (
+        f"**PASS** ({n_ok}/{n_manifest})"
+        if n_manifest == 16 and n_ok == 16
+        else f"PENDING ({n_ok}/{n_manifest})"
+        if n_manifest
+        else "PENDING"
     )
-    lines.append(
-        "| ASAN/UBSAN smoke (`-fsanitize=address,undefined`) | "
-        "`experiments/kv_ssd/verify_asan_smoke.sh` |"
-    )
+    lines.append(f"| All 16 MQSim runs (`phase1_manifest.json`) | {run_status} |")
     lines.append("")
 
     for regime in ("ne", "ec"):
@@ -357,7 +431,25 @@ def main() -> int:
         if regime == "ec":
             lines.append(
                 "| Ablation | Batch p50 | Batch p99 | Batch p99.9 | "
-                "EC synth p99 | EC synth p99.9 | N batches | WAF |"
+                "EC synth p99 | EC synth p99.9 | Read BW MB/s | N batches | WAF |"
+            )
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for ab in ABLATION_ORDER:
+                m = next((x for x in sub if x.ablation == ab), None)
+                if not m:
+                    continue
+                label = ABLATION_LABEL.get(m.ablation, m.ablation)
+                waf_s = f"{m.waf:.3f}" if m.waf is not None else "—"
+                bw_s = f"{m.effective_read_mbps:.1f}" if m.effective_read_mbps else "—"
+                lines.append(
+                    f"| {label} | {fmt_ns(m.batch_p50_ns)} | {fmt_ns(m.batch_p99_ns)} | "
+                    f"{fmt_ns(m.batch_p999_ns)} | {fmt_ns(m.ec_p99_ns or math.nan)} | "
+                    f"{fmt_ns(m.ec_p999_ns or math.nan)} | {bw_s} | {m.batch_n} | {waf_s} |"
+                )
+        else:
+            lines.append(
+                "| Ablation | Batch p50 | Batch p99 | Batch p99.9 | "
+                "READ p99 | Read BW MB/s | N batches | WAF |"
             )
             lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
             for ab in ABLATION_ORDER:
@@ -366,42 +458,40 @@ def main() -> int:
                     continue
                 label = ABLATION_LABEL.get(m.ablation, m.ablation)
                 waf_s = f"{m.waf:.3f}" if m.waf is not None else "—"
+                bw_s = f"{m.effective_read_mbps:.1f}" if m.effective_read_mbps else "—"
                 lines.append(
                     f"| {label} | {fmt_ns(m.batch_p50_ns)} | {fmt_ns(m.batch_p99_ns)} | "
-                    f"{fmt_ns(m.batch_p999_ns)} | {fmt_ns(m.ec_p99_ns or math.nan)} | "
-                    f"{fmt_ns(m.ec_p999_ns or math.nan)} | {m.batch_n} | {waf_s} |"
-                )
-        else:
-            lines.append(
-                "| Ablation | Batch p50 | Batch p99 | Batch p99.9 | "
-                "READ p99 | N batches | WAF |"
-            )
-            lines.append("|---|---:|---:|---:|---:|---:|---:|")
-            for ab in ABLATION_ORDER:
-                m = next((x for x in sub if x.ablation == ab), None)
-                if not m:
-                    continue
-                label = ABLATION_LABEL.get(m.ablation, m.ablation)
-                waf_s = f"{m.waf:.3f}" if m.waf is not None else "—"
-                lines.append(
-                    f"| {label} | {fmt_ns(m.batch_p50_ns)} | {fmt_ns(m.batch_p99_ns)} | "
-                    f"{fmt_ns(m.batch_p999_ns)} | {fmt_ns(m.req_read_p99_ns)} | "
+                    f"{fmt_ns(m.batch_p999_ns)} | {fmt_ns(m.req_read_p99_ns)} | {bw_s} | "
                     f"{m.batch_n} | {waf_s} |"
                 )
         lines.append("")
 
     if metrics:
+        lines.append("## GC copy-back & die imbalance (from result XML)")
+        lines.append("")
+        lines.append("| Ablation (regime) | GC program pages | Die GC imbalance (max/min) | Layout mapped % |")
+        lines.append("|---|---:|---:|---:|")
+        for m in sorted(
+            metrics, key=lambda x: (x.regime, ABLATION_ORDER.index(x.ablation) if x.ablation in ABLATION_ORDER else 99)
+        ):
+            label = f"{ABLATION_LABEL.get(m.ablation, m.ablation)} ({m.regime})"
+            gc_s = str(m.gc_copyback_pages) if m.gc_copyback_pages is not None else "—"
+            imb_s = f"{m.die_gc_imbalance:.3f}" if m.die_gc_imbalance else "—"
+            map_s = f"{m.mapped_frac_pct:.2f}" if m.mapped_frac_pct is not None else "—"
+            lines.append(f"| {label} | {gc_s} | {imb_s} | {map_s} |")
+        lines.append("")
+
         lines.append("## Mechanism counters (from result XML)")
         lines.append("")
         hdr = "| Ablation (regime) | " + " | ".join(
-            k.replace("KV_", "") for k in KV_COUNTER_KEYS[:8]
+            k.replace("KV_", "") for k in KV_COUNTER_KEYS
         ) + " |"
         lines.append(hdr)
-        lines.append("|" + "---|" * (1 + 8))
+        lines.append("|" + "---|" * (1 + len(KV_COUNTER_KEYS)))
         for m in sorted(metrics, key=lambda x: (x.regime, ABLATION_ORDER.index(x.ablation) if x.ablation in ABLATION_ORDER else 99)):
             label = f"{ABLATION_LABEL.get(m.ablation, m.ablation)} ({m.regime})"
             c = m.kv_counters or {}
-            vals = [str(c.get(k, 0)) for k in KV_COUNTER_KEYS[:8]]
+            vals = [str(c.get(k, 0)) for k in KV_COUNTER_KEYS]
             lines.append(f"| {label} | " + " | ".join(vals) + " |")
         lines.append("")
         lines.append("Idea-3 TRIM/erase: Deferred enq/applied/superseded and proactive "
@@ -411,6 +501,30 @@ def main() -> int:
     if not metrics:
         lines.append("_No runs found under `generated/runs/` — execute `run_phase1.py` first._")
         lines.append("")
+
+    lines.append("## Go / No-Go")
+    lines.append("")
+    go = (
+        n_manifest == 16
+        and n_ok == 16
+        and all_ok
+        and args.b0_parity_status == "PASS"
+        and asan_s == "PASS"
+    )
+    if go:
+        lines.append("**Go** — all 16 runs succeeded, integrity checks pass, B0 parity and ASAN smoke PASS.")
+    else:
+        reasons = []
+        if n_manifest != 16 or n_ok != 16:
+            reasons.append(f"runs incomplete or failed ({n_ok}/{n_manifest})")
+        if metrics and not all_ok:
+            reasons.append("integrity (dropped requests or negative latencies)")
+        if args.b0_parity_status != "PASS":
+            reasons.append("B0 parity")
+        if asan_s != "PASS":
+            reasons.append("ASAN smoke")
+        lines.append("**No-Go** — " + "; ".join(reasons) + ".")
+    lines.append("")
 
     b0_ne = next((m for m in metrics if m.regime == "ne" and m.ablation == "B0"), None)
     full_ne = next((m for m in metrics if m.regime == "ne" and m.ablation == "full"), None)

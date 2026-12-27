@@ -449,6 +449,11 @@ namespace SSD_Components
 			}
 
 			std::map<LPA_type, page_status_type> lpa_set_for_preconditioning;//Stores the preconditioned LPAs
+			if (DeviceParameterSet::Enable_Bimodal_Placement
+				&& DeviceParameterSet::Preconditioning_Layout_File.empty()) {
+				PRINT_ERROR("Enable_Bimodal_Placement requires a non-empty Preconditioning_Layout_File for stream "
+					<< stat->Stream_id << ".")
+			}
 			if (!DeviceParameterSet::Preconditioning_Layout_File.empty()) {
 				LPA_type layout_mapped = 0;
 				if (ApplyKvLayoutPreconditioning(

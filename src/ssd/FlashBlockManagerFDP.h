@@ -85,6 +85,10 @@ namespace SSD_Components
             stream_id_type streamId,
             uint16_t ruh,
             const NVM::FlashMemory::PhysicalPageAddress& plane_address);
+        void AllocateDataFrontierPagePreconditioning(
+            stream_id_type streamId,
+            NVM::FlashMemory::PhysicalPageAddress& page_address,
+            const FDPPlacementIdentifierType& placement);
     private:
         uint16_t NRG_ = 1; //Number of Reclaim Groups used for FDP
         uint16_t NRUH_ = FDPPlacementIdentifierType::HANDLE_COUNT; //Number of Reclaim Unit Handles used for FDP

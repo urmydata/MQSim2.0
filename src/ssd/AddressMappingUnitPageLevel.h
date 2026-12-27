@@ -231,6 +231,8 @@ namespace SSD_Components
 			const FDPPlacementIdentifierType& placement);
 		void AnnotateLayoutFdpRuh(stream_id_type stream_id,
 			const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh);
+		void StampLayoutPhysicalRuhFromGmt(stream_id_type stream_id,
+			const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh);
 		int LoadCMTPreconditioning(stream_id_type stream_id, LPA_type lpa) override;
 
         unsigned int GetCmtUsage(stream_id_type stream_id) override;
@@ -319,6 +321,7 @@ namespace SSD_Components
 			flash_chip_ID_type ChipID{};
 			flash_die_ID_type DieID{};
 			unsigned int pagesPlaced = 0;
+			unsigned int pagesTotal = 0;
 		};
 		std::unordered_map<io_request_id_type, SwaRequestPlacement> swa_request_placement_;
 		void clearSwaRequestState(io_request_id_type request_id);

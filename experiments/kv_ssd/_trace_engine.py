@@ -348,7 +348,7 @@ def convert_trace(
                 return
             trace_lines.append(f"{t_ns} 0 {v.lba} {v.sectors} 2")
             sidecar_lines.append(
-                f"0 {v.size_class} 65535 NA"
+                f"{batch_id} {v.size_class} 65535 NA"
             )
             shard_trim_count += 1
             stats.shard_trims += 1
@@ -387,7 +387,7 @@ def convert_trace(
                         continue
                 trace_lines.append(f"{t_ns} 0 {lba} {sectors} 0")
                 sidecar_lines.append(
-                    f"0 {size_class} {ruh} {lifetime_class(ruh, size_class)}"
+                    f"{batch_id} {size_class} {ruh} {lifetime_class(ruh, size_class)}"
                 )
                 shard_write_count += 1
                 stats.shard_writes += 1

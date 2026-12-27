@@ -1506,6 +1506,23 @@ namespace SSD_Components
 		}
 	}
 
+	void AddressMappingUnitPageLevel::StampLayoutPhysicalRuhFromGmt(stream_id_type stream_id,
+		const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh)
+	{
+		AddressMappingDomain* domain = domains[stream_id];
+		for (const auto& [lpa, ruh] : lpa_to_ruh) {
+			const PPA_type ppa = domain->GlobalMappingTable[lpa].PPA;
+			if (ppa == NO_PPA) {
+				continue;
+			}
+			NVM::FlashMemory::PhysicalPageAddress address;
+			ppaToAddress(ppa, address);
+			PlaneBookKeepingType* plane_record = block_manager->GetPlaneBookkeepingEntry(address);
+			plane_record->Blocks[address.BlockID].reclaimGroupId = 0;
+			plane_record->Blocks[address.BlockID].reclaimUnitId = ruh;
+		}
+	}
+
 	void AddressMappingUnitPageLevel::AllocateKvSwSuperpagePreconditioning(const stream_id_type stream_id,
 		std::map<LPA_type, page_status_type>& lpa_list,
 		const FDPPlacementIdentifierType& placement)
@@ -1534,20 +1551,19 @@ namespace SSD_Components
 			const flash_plane_ID_type plane = domain->Plane_ids[pageInSuperpage % planeCount];
 			NVM::FlashMemory::PhysicalPageAddress plane_address(
 				place.ChannelID, place.ChipID, place.DieID, plane, 0, 0);
-			std::vector<NVM::FlashMemory::PhysicalPageAddress> addresses;
-			addresses.emplace_back(plane_address);
-			block_manager->AllocatePagesAndInvalidateRemainingPreconditioning(
-				stream_id, plane_address, addresses, placement);
-			for (auto& address : addresses) {
-				const LPA_type lpa = lpa_entry.first;
-				const PPA_type ppa = addressToPpa(address);
-				flash_controller->ChangeMemoryStatusPreconditioning(&address, &lpa);
-				domains[stream_id]->GlobalMappingTable[lpa].PPA = ppa;
-				domains[stream_id]->GlobalMappingTable[lpa].reclaimGroupId = placement.reclaimGroupIdentifier;
-				domains[stream_id]->GlobalMappingTable[lpa].reclaimUnitId = placement.placementHandle;
-				domains[stream_id]->GlobalMappingTable[lpa].WrittenStateBitmap = lpa_entry.second;
-				domains[stream_id]->GlobalMappingTable[lpa].TimeStamp = 0;
+			auto* fdp_mgr = dynamic_cast<FlashBlockManagerFDP*>(block_manager);
+			if (fdp_mgr == nullptr) {
+				PRINT_ERROR("SWA layout preconditioning requires FlashBlockManagerFDP")
 			}
+			fdp_mgr->AllocateDataFrontierPagePreconditioning(stream_id, plane_address, placement);
+			const LPA_type lpa = lpa_entry.first;
+			const PPA_type ppa = addressToPpa(plane_address);
+			flash_controller->ChangeMemoryStatusPreconditioning(&plane_address, &lpa);
+			domains[stream_id]->GlobalMappingTable[lpa].PPA = ppa;
+			domains[stream_id]->GlobalMappingTable[lpa].reclaimGroupId = placement.reclaimGroupIdentifier;
+			domains[stream_id]->GlobalMappingTable[lpa].reclaimUnitId = placement.placementHandle;
+			domains[stream_id]->GlobalMappingTable[lpa].WrittenStateBitmap = lpa_entry.second;
+			domains[stream_id]->GlobalMappingTable[lpa].TimeStamp = 0;
 			pageInSuperpage++;
 			if (pageInSuperpage >= planeCount) {
 				pageInSuperpage = 0;
@@ -2084,6 +2100,7 @@ namespace SSD_Components
 			if (is_for_gc) {
 				ppaToAddress(old_ppa, oldAddr);
                 block_manager->InvalidatePage(oldAddr);
+				registerProactiveZeroCopyIfFullyInvalid(oldAddr);
 				page_status_type page_status_in_cmt = domain->GetPageStatus(_idealMappingTable, transaction->Stream_id, transaction->LPA);
 				if (page_status_in_cmt != transaction->write_sectors_bitmap)
 					PRINT_ERROR("Unexpected mapping table status in allocate_page_in_plane_for_user_write for a GC/WL write!")
@@ -2094,6 +2111,7 @@ namespace SSD_Components
 				if (status_intersection == prev_page_status) {
 					ppaToAddress(old_ppa, oldAddr);
                     block_manager->InvalidatePage(oldAddr);
+					registerProactiveZeroCopyIfFullyInvalid(oldAddr);
 				} else {
 					page_status_type read_pages_bitmap = status_intersection ^ prev_page_status;
 					NVMTransactionFlashRD *update_read_tr = new NVMTransactionFlashRD(transaction->source, transaction->Stream_id,
@@ -2102,6 +2120,7 @@ namespace SSD_Components
 					ppaToAddress(old_ppa, update_read_tr->address);
 					block_manager->readTransactionIssued(update_read_tr->address);//Inform block manager about a new transaction as soon as the transaction's target address is determined
                     block_manager->InvalidatePage(update_read_tr->address);
+					registerProactiveZeroCopyIfFullyInvalid(update_read_tr->address);
 					transaction->RelatedRead = update_read_tr;
 				}
 			}
@@ -2181,6 +2200,7 @@ namespace SSD_Components
 			NVM::FlashMemory::PhysicalPageAddress prevAddr;
 			ppaToAddress(old_MPPN, prevAddr);
 			block_manager->InvalidatePage(prevAddr);
+			registerProactiveZeroCopyIfFullyInvalid(prevAddr);
 		}
 
 		block_manager->AllocateBlockPageForAddrTranslationWrite(transaction, false);
@@ -3504,11 +3524,7 @@ namespace SSD_Components
 			return;
 		}
 		if (request->type == UserRequestType::WRITE && isLargeKvWrite(request)) {
-			auto it = swa_request_placement_.find(request->ID);
-			if (it != swa_request_placement_.end()) {
-				padSwaSuperpageTailIfNeeded(request->streamId, it->second);
-				clearSwaRequestState(request->ID);
-			}
+			clearSwaRequestState(request->ID);
 		}
 	}
 
@@ -3526,6 +3542,7 @@ namespace SSD_Components
 		const unsigned int totalDies = channels * chips * diesPerChip;
 		auto& place = swa_request_placement_[ur->ID];
 		if (place.pagesPlaced == 0) {
+			place.pagesTotal = static_cast<unsigned int>(ur->transactionList.size());
 			const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
 			const unsigned int chIndex = k % channels;
 			const unsigned int chipIndex = (k / channels) % chips;
@@ -3543,6 +3560,10 @@ namespace SSD_Components
 		transaction->address.ChannelID = place.ChannelID;
 		device_stats_.KV_Bimodal_Large_Tier_Placements++;
 		device_stats_.KV_SWA_Plane_Aligned_Writes++;
+		if (place.pagesTotal > 0 && place.pagesPlaced >= place.pagesTotal) {
+			padSwaSuperpageTailIfNeeded(transaction->Stream_id, place);
+			clearSwaRequestState(ur->ID);
+		}
 	}
 
 	void AddressMappingUnitPageLevel::registerProactiveZeroCopyIfFullyInvalid(const NVM::FlashMemory::PhysicalPageAddress& page_address)

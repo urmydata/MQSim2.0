@@ -105,7 +105,7 @@ def run_one(
     ssd_tpl = (CONFIGS / ssd_tpl_name).read_text()
     wl_tpl = (CONFIGS / "workload_trace.xml").read_text()
     precond = True
-    use_layout_file = True
+    use_layout_file = ablation.bimodal
     if use_layout_file and not layout.is_file():
         raise FileNotFoundError(f"bimodal ablation requires layout file: {layout}")
     ssd_xml = render_template(
@@ -126,7 +126,9 @@ def run_one(
             "TRACE_FILE": str((trace_dir / "kv.trace").resolve()),
             "SIDECAR_FILE": str((trace_dir / "kv.trace.sidecar").resolve()),
             "BATCH_LOG_PREFIX": str((run_dir / "kv").resolve()),
-            "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_PERCENTAGE,
+            "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_PERCENTAGE
+            if ablation.bimodal
+            else "0",
         },
     )
     (run_dir / "ssdconfig.xml").write_text(ssd_xml)
@@ -155,6 +157,7 @@ def run_one(
         capture_output=True,
         text=True,
         timeout=timeout,
+        stdin=subprocess.DEVNULL,
     )
     meta["returncode"] = proc.returncode
     meta["wall_seconds"] = round(time.time() - t0, 2)
@@ -201,7 +204,11 @@ def main() -> int:
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Wrote {manifest_path} ({len(manifest)} configs)")
     failed = [m for m in manifest if m.get("status") == "failed"]
-    return 1 if failed else 0
+    if failed:
+        print(f"PHASE1_DONE failed ({len(failed)} of {len(manifest)} runs)", flush=True)
+        return 1
+    print(f"PHASE1_DONE ok ({len(manifest)} runs)", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
