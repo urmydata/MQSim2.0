@@ -206,5 +206,30 @@ The **Read_BW > 100 MB/s** guard cannot pass at this `time_scale` without violat
 
 Completed batches **N=1851**, batch **p99 ≈ 8137 ms**. Representative slow batch **#189** (~16.1 s): host queue p99 **1 µs** vs device_response p99 **≈ batch latency** → tail is **device-side** (flash program/erase, GC, suspend), not NVMe admission backlog. MQSim serviced **157690/157690** requests on this run.
 
-**I1 host backlog vs B0 (post-UAF, release `ne_I1` @ 3000):** No SIGSEGV; quiescence with **Submission_backlog≈65525**, **CanAcceptMoreUserIO=FALSE**, **parked overfull=0**, eligible GC victims on 79 planes. **17848/157690** serviced. B0 completes with cache admission staying open; I1 fans out large writes and can fill the 1 GiB write-back cache while a handful of host slots (10) stop completing—NVMe/cache admission deadlock, not a plane GC stall. SWA die-steal in fallback `assignDie` was fixed (`ab37593`) but the same stall persists → further work needed on in-flight completion / cache drain.
+## Diagnosis: `ne_I1` admission deadlock (write staging, post-`e56c17d`)
+
+**Evidence (forensics on quiescence, SWA-only build, full trace):** **17848/157690** serviced; **Submission_backlog≈65525**; **10** `Waiting_user_requests` / **10** `InProgressRequests`; **CanAcceptMoreUserIO=FALSE**; **parked overfull=0**; **CMT/barrier waiters=0**.
+
+**Traced stall at device (not host batch completion):**
+- `write-staging: sram_occupied_bytes=2097152` (full **2 MiB** `Write_Staging_SRAM_Capacity`), **`staging_pool_entries=128`** (= 128×16 KiB pages), **`staging_pending=0`**, all **128** pool entries **`phys_det=1`** (address allocated, memory transfer finished).
+- **10** stuck host writes are **multi-page SWA** (`transactionList` 276–333 pages, `sectorsServicedInCache=0`); **`deferred_write_requests=10`** — no chunk ever admitted because staging never drained.
+- Example waiting ids: `17290`, `17394`, `17826` (1 page remainder), `17857`.
+
+**Mechanism:** `Device_Level_Data_Caching_Mode=TURNED_OFF` still uses **2 MiB write staging** for admission (`DataCacheManagerFlashSimple::CanAcceptMoreUserIO`). Transactions reserve staging at admit + `AssignPpaAndDispatch`; release was keyed to **NAND completion** while **128** entries had **`physicalAddressDetermined`** and **`StagingTransferPending=0`** at quiescence — occupancy never returned, deferred multi-page writes never retried, NVMe fetch stayed blocked.
+
+**Rejected / partial fix attempts (this pass):** (a) `retryDeferredWriteRequests` from `MEMORY_WRITE_FOR_USERIO_FINISHED` **before** PHY release — regression to **4022** serviced / **243** in-flight (reentrancy). (b) Release **all** staging on memory ACK — eventual **`NO_LPA`** / crash after long runs. (c) Park-path release without completing SRAM event-path retry — **7968** serviced.
+
+**SWA fixes applied (keep):** die-fallback keeps `swa_request_placement_` + `commitKvLargeTierPagePlaced` counting; no die re-assign on retry; tail padding only when `dieReserved`; pagesTotal sticky on first page.
+
+**Next fix (not landed):** Release staging occupancy on **modeled memory-transfer completion** (and on AMU **park** paths) with **deferred retry after** `ExecuteSimulatorEvent` (SRAM path must not `return` before retry); confirm **128** pool drains and **157690/157690** without `NO_LPA`.
+
+## Diagnosis: EC `Inconsistency found when moving a page for GC/WL` (unchanged)
+
+Still fails on `ec_I1*` replay after **90%** preconditioning — mapping changes under GC read (SWA superpage / padding / deferred TRIM suspects). **Not fixed this pass.**
+
+## Items 3–5 (not completed this pass)
+
+- **Batch latency definition / batch #189:** not re-analyzed in harness this pass (prior note: first-arrival batch window in `IOFlowTraceBased.cpp`).
+- **`validate_harness()` Read_BW → achieved/offered ≥ 0.95** and **time_scale sweep:** not implemented.
+- **Full 16 + sweep + B0/ASAN re-verify:** not run to completion in this turn.
 

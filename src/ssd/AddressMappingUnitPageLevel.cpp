@@ -3645,10 +3645,12 @@ namespace SSD_Components
 		const unsigned int totalDies = channels * chips * diesPerChip;
 		auto& place = swa_request_placement_[reqId];
 		if (place.pagesPlaced == 0) {
-			if (transaction->kvPagesTotal > 0) {
-				place.pagesTotal = transaction->kvPagesTotal;
-			} else if (transaction->userIORequest != nullptr) {
-				place.pagesTotal = static_cast<unsigned int>(transaction->userIORequest->transactionList.size());
+			if (place.pagesTotal == 0) {
+				if (transaction->kvPagesTotal > 0) {
+					place.pagesTotal = transaction->kvPagesTotal;
+				} else if (transaction->userIORequest != nullptr) {
+					place.pagesTotal = static_cast<unsigned int>(transaction->userIORequest->transactionList.size());
+				}
 			}
 			auto assignDie = [&](unsigned int k) -> bool {
 				const unsigned int chIndex = k % channels;
@@ -3670,19 +3672,17 @@ namespace SSD_Components
 				place.dieReserved = true;
 				return true;
 			};
-			for (unsigned int attempt = 0; attempt < (totalDies > 0 ? totalDies : 1u); attempt++) {
-				const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
-				if (assignDie(k)) {
-					break;
+			if (!place.dieReserved) {
+				for (unsigned int attempt = 0; attempt < (totalDies > 0 ? totalDies : 1u); attempt++) {
+					const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
+					if (assignDie(k)) {
+						break;
+					}
 				}
 			}
-			if (!place.dieReserved) {
-				/* All dies are reserved by other in-flight superpages — do not steal
-				 * another request's reservation (that orphans SWA state and deadlocks
-				 * NVMe admission). Fall back to stock CWDP placement for this write. */
-				swa_request_placement_.erase(reqId);
-				return;
-			}
+		}
+		if (!place.dieReserved) {
+			return;
 		}
 		const unsigned int pageIdx = place.pagesPlaced;
 		const flash_plane_ID_type plane = domain->Plane_ids[pageIdx % planeCount];
@@ -3707,8 +3707,10 @@ namespace SSD_Components
 		SwaRequestPlacement& place = it->second;
 		place.pagesPlaced++;
 		if (place.pagesTotal > 0 && place.pagesPlaced >= place.pagesTotal) {
-			padSwaSuperpageTailIfNeeded(transaction->Stream_id, place);
-			releaseSwaDieReservation(place, reqId);
+			if (place.dieReserved) {
+				padSwaSuperpageTailIfNeeded(transaction->Stream_id, place);
+				releaseSwaDieReservation(place, reqId);
+			}
 			clearSwaRequestState(reqId);
 		}
 	}
