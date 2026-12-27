@@ -339,7 +339,6 @@ namespace SSD_Components
             plane_record->Data_wf[id]->Stream_id = streamId;
             plane_record->Data_wf[id]->reclaimGroupId = static_cast<uint16_t>(rgi);
             plane_record->Data_wf[id]->reclaimUnitId = static_cast<uint16_t>(ruh);
-            gc_and_wl_unit->CheckGcRequired(plane_record->getFreeBlockPoolSize(), page_address);
         }
 
         if (plane_record->Data_wf[id]->Current_page_write_index >= pagesPerBlock) {
@@ -369,7 +368,6 @@ namespace SSD_Components
             plane_record->Data_wf[id]->Stream_id = streamId;
             plane_record->Data_wf[id]->reclaimGroupId = DEFAULT_RGI_;
             plane_record->Data_wf[id]->reclaimUnitId = ruh;
-            gc_and_wl_unit->CheckGcRequired(plane_record->getFreeBlockPoolSize(), plane_address);
         }
         plane_record->checkBookkeepingCorrectness(target);
         return target;

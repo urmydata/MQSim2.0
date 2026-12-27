@@ -3652,11 +3652,10 @@ namespace SSD_Components
 		auto& place = swa_request_placement_[reqId];
 		if (place.pagesPlaced == 0) {
 			if (place.pagesTotal == 0) {
-				if (transaction->kvPagesTotal > 0) {
-					place.pagesTotal = transaction->kvPagesTotal;
-				} else if (transaction->userIORequest != nullptr) {
-					place.pagesTotal = static_cast<unsigned int>(transaction->userIORequest->transactionList.size());
+				if (transaction->kvPagesTotal == 0) {
+					PRINT_ERROR("Bimodal SWA write missing kvPagesTotal on request " << reqId)
 				}
+				place.pagesTotal = transaction->kvPagesTotal;
 			}
 			auto assignDie = [&](unsigned int k) -> bool {
 				const unsigned int chIndex = k % channels;

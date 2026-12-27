@@ -138,15 +138,13 @@ namespace SSD_Components
 
 	void DataCacheManagerFlashSimple::tryBroadcastFreeSlotAvailableInCache(stream_id_type streamId)
 	{
-		if (DeviceParameterSet::Enable_Bimodal_Placement) {
-			/* Staging backpressure can idle the event queue while user writes
-			 * still sit in TSU chip queues; nudge scheduling whenever capacity
-			 * may have changed. */
-			static_cast<FTL*>(nvm_firmware)->TSU->RetryPendingTransactions();
+		if (!deferred_write_requests_.empty()) {
+			return;
 		}
 		if (wasUnderBackpressure && CanAcceptMoreUserIO()) {
 			wasUnderBackpressure = false;
 			BroadcastFreeSlotAvailableInCache(streamId);
+			static_cast<FTL*>(nvm_firmware)->TSU->RetryPendingTransactions();
 		}
 	}
 
@@ -229,9 +227,9 @@ namespace SSD_Components
 		}
 	}
 
-	bool DataCacheManagerFlashSimple::isBimodalLargeKvWriteAdmission(const UserRequest* user_request)
+	bool DataCacheManagerFlashSimple::isLargeKvWriteStagingQuota(const UserRequest* user_request)
 	{
-		if (!DeviceParameterSet::Enable_Bimodal_Placement || user_request->type != UserRequestType::WRITE) {
+		if (user_request->type != UserRequestType::WRITE) {
 			return false;
 		}
 		if (user_request->kvSizeClass == KvSizeClass::CSA) {
@@ -240,7 +238,7 @@ namespace SSD_Components
 		return user_request->sizeInByte > DeviceParameterSet::SWA_Size_Threshold_Bytes;
 	}
 
-	unsigned int DataCacheManagerFlashSimple::bimodalLargeWriteStagingCapBytes() const
+	unsigned int DataCacheManagerFlashSimple::largeWriteStagingQuotaBytes() const
 	{
 		/* At most 1/8 of the device-wide staging pool per large SWA host request,
 		 * so several multi-megabyte objects can share the 2 MiB pool without one
@@ -438,8 +436,8 @@ namespace SSD_Components
 					if (!stagingFits(bytes, staging_sram_occupied_bytes, staging_dram_occupied_bytes, use_dram)) {
 						break; // stop admitting further transactions; preserves order
 					}
-					if (isBimodalLargeKvWriteAdmission(user_request)) {
-						const unsigned int cap = bimodalLargeWriteStagingCapBytes();
+					if (isLargeKvWriteStagingQuota(user_request)) {
+						const unsigned int cap = largeWriteStagingQuotaBytes();
 						if (stagingBytesReservedForRequest(user_request) + bytes > cap) {
 							break;
 						}
@@ -475,7 +473,7 @@ namespace SSD_Components
 					// Something remains unadmitted this pass -- park for retry
 					// once this pass's own admitted chunk (if any) completes
 					// and releases capacity, or once something else does.
-					deferred_write_requests_.push(user_request);
+					deferred_write_requests_.push_back(user_request);
 				}
 
 				if (sram_bytes_total > 0) {
@@ -519,22 +517,23 @@ namespace SSD_Components
 
 	void DataCacheManagerFlashSimple::retryDeferredWriteRequests()
 	{
-		/* Only ever the FRONT request, and only one retry attempt per release.
-		 * Skipping past it to try a later, possibly-smaller arrival would let
-		 * that later request cut ahead of an earlier one still parked here.
-		 * Reprocessing re-enters processNewUserRequest's own TURNED_OFF
-		 * branch from the top, which admits as much of `next`'s own
-		 * (possibly already-partially-admitted) remaining transactionList as
-		 * fits now and pushes it right back onto this same queue, in the same
-		 * position, if anything is still left over -- the identical admission
-		 * logic a freshly-arrived request uses, not a second,
-		 * independently-maintained copy of it. */
 		if (deferred_write_requests_.empty()) {
 			return;
 		}
-		UserRequest* next = deferred_write_requests_.front();
-		deferred_write_requests_.pop();
-		processNewUserRequest(next);
+		bool progress = false;
+		do {
+			progress = false;
+			const std::size_t pass_count = deferred_write_requests_.size();
+			for (std::size_t i = 0; i < pass_count; i++) {
+				UserRequest* next = deferred_write_requests_.front();
+				deferred_write_requests_.pop_front();
+				const std::size_t remaining_before = next->transactionList.size();
+				processNewUserRequest(next);
+				if (next->transactionList.size() < remaining_before) {
+					progress = true;
+				}
+			}
+		} while (progress && !deferred_write_requests_.empty());
 	}
 
 	void DataCacheManagerFlashSimple::writeToDestageBuffer(UserRequest* user_request)
@@ -659,15 +658,8 @@ namespace SSD_Components
 				 * resume. */
 				NVMTransactionFlashWR* tr = static_cast<NVMTransactionFlashWR*>(transaction);
 				self->releaseStagingReservationForWrite(tr);
-				if (DeviceParameterSet::Enable_Bimodal_Placement) {
-					/* Chunked large SWA writes must reclaim staging before new NVMe
-					 * fetches consume the freed slot (FIFO deferred queue). */
-					self->retryDeferredWriteRequests();
-					self->tryBroadcastFreeSlotAvailableInCache(transaction->Stream_id);
-				} else {
-					self->tryBroadcastFreeSlotAvailableInCache(transaction->Stream_id);
-					self->retryDeferredWriteRequests();
-				}
+				self->retryDeferredWriteRequests();
+				self->tryBroadcastFreeSlotAvailableInCache(transaction->Stream_id);
 				break;
 			}
 			case Caching_Mode::WRITE_CACHE:

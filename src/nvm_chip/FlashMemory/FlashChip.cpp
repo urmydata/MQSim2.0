@@ -183,7 +183,7 @@ namespace NVM
 			Die* targetDie = nullptr;
 			for (unsigned int dieIdx = 0; dieIdx < die_no; dieIdx++) {
 				Die* d = Dies[dieIdx];
-				if (d->CurrentCMD == command || d->SuspendedCMD == command) {
+				if (d->CurrentCMD == command) {
 					targetDie = d;
 					break;
 				}

@@ -389,7 +389,7 @@ void TSUPriorityOutOfOrder::Schedule()
 
 Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextReadServiceQueue(NVM::FlashMemory::FlashChip *chip)
 {
-    if (UserReadTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT].size() > 0)
+    if (userReadQueueHasReadyTransaction(UserReadTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT]))
     {
         return &UserReadTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT];
     }
@@ -412,7 +412,7 @@ Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextReadServiceQueue(NVM::Fla
             }
         }
         if (IOFlowPriorityClass::GetSchedulingWeight(nextPriorityClassRead[chip->ChannelID][chip->ChipID]) >= currentWeightRead[chip->ChannelID][chip->ChipID]
-            && UserReadTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassRead[chip->ChannelID][chip->ChipID]].size() > 0)
+            && userReadQueueHasReadyTransaction(UserReadTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassRead[chip->ChannelID][chip->ChipID]]))
         {
             return &UserReadTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassRead[chip->ChannelID][chip->ChipID]];
         }
@@ -422,7 +422,7 @@ Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextReadServiceQueue(NVM::Fla
     // queue. Fall back to any available queue so outstanding I/O cannot deadlock.
     for (int priority = IOFlowPriorityClass::HIGH; priority <= IOFlowPriorityClass::LOW; priority++)
     {
-        if (!UserReadTRQueue[chip->ChannelID][chip->ChipID][priority].empty())
+        if (userReadQueueHasReadyTransaction(UserReadTRQueue[chip->ChannelID][chip->ChipID][priority]))
             return &UserReadTRQueue[chip->ChannelID][chip->ChipID][priority];
     }
 
@@ -571,7 +571,7 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
 
 Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextWriteServiceQueue(NVM::FlashMemory::FlashChip *chip)
 {
-    if (UserWriteTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT].size() > 0)
+    if (userWriteQueueHasReadyTransaction(UserWriteTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT]))
     {
         return &UserWriteTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT];
     }
@@ -594,7 +594,7 @@ Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextWriteServiceQueue(NVM::Fl
             }
         }
         if (IOFlowPriorityClass::GetSchedulingWeight(nextPriorityClassWrite[chip->ChannelID][chip->ChipID]) >= currentWeightWrite[chip->ChannelID][chip->ChipID]
-            && UserWriteTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassWrite[chip->ChannelID][chip->ChipID]].size() > 0)
+            && userWriteQueueHasReadyTransaction(UserWriteTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassWrite[chip->ChannelID][chip->ChipID]]))
         {
             return &UserWriteTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassWrite[chip->ChannelID][chip->ChipID]];
         }
@@ -602,7 +602,7 @@ Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextWriteServiceQueue(NVM::Fl
 
     for (int priority = IOFlowPriorityClass::HIGH; priority <= IOFlowPriorityClass::LOW; priority++)
     {
-        if (!UserWriteTRQueue[chip->ChannelID][chip->ChipID][priority].empty())
+        if (userWriteQueueHasReadyTransaction(UserWriteTRQueue[chip->ChannelID][chip->ChipID][priority]))
             return &UserWriteTRQueue[chip->ChannelID][chip->ChipID][priority];
     }
 
@@ -688,6 +688,12 @@ bool TSUPriorityOutOfOrder::serviceWriteTransaction(NVM::FlashMemory::FlashChip 
         }
         suspensionRequired = true;
         break;
+    case ChipStatus::WRITING:
+        if (DeviceParameterSet::Enable_Bimodal_Placement
+            && anyReadyWriteTargetsFreeDie(chip, sourceQueue1, sourceQueue2)) {
+            break;
+        }
+        return false;
     default:
         return false;
     }

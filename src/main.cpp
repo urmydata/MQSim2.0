@@ -683,7 +683,26 @@ static size_t PrintQuiescenceDiagnostics(StorageSubsystem* ss)
 			"detailed per-plane accounting is not available for it." << endl;
 		return host_backlog;
 	}
-	cout << "  HasOutstandingPhysicalWork: " << (ftl->HasOutstandingPhysicalWork() ? "YES" : "NO") << endl;
+	const bool hopw = ftl->HasOutstandingPhysicalWork();
+	cout << "  HasOutstandingPhysicalWork: " << (hopw ? "YES" : "NO") << endl;
+	const bool tsu_out = ftl->TSU != nullptr && ftl->TSU->HasOutstandingTransactions();
+	const bool phy_out = ftl->PHY != nullptr && ftl->PHY->HasOutstandingPhysicalCommands();
+	const bool gc_out = ftl->BlockManager->HasOutstandingGcOrFoldbackWork();
+	const bool overfull_out = ftl->Address_Mapping_Unit->HasAnyOverfullPendingTransactions();
+	const bool cmt_out = ftl->Address_Mapping_Unit->TotalBarrierAndCmtWaiterCount() > 0;
+	cout << "  HasOutstandingPhysicalWork subterms:" << endl;
+	cout << "    TSU->HasOutstandingTransactions(): " << (tsu_out ? "YES" : "NO") << endl;
+	cout << "    PHY->HasOutstandingPhysicalCommands(): " << (phy_out ? "YES" : "NO") << endl;
+	cout << "    BlockManager->HasOutstandingGcOrFoldbackWork(): " << (gc_out ? "YES" : "NO") << endl;
+	cout << "    Address_Mapping_Unit->HasAnyOverfullPendingTransactions(): " << (overfull_out ? "YES" : "NO") << endl;
+	cout << "    Address_Mapping_Unit->TotalBarrierAndCmtWaiterCount()>0: " << (cmt_out ? "YES" : "NO") << endl;
+	if (hopw) {
+		if (phy_out) {
+			cout << "  quiescence classifier: H1 (PHY outstanding — stale COMMAND_FINISHED / die bookkeeping)" << endl;
+		} else if (tsu_out) {
+			cout << "  quiescence classifier: H2 (TSU queued, PHY idle — queue selection / lost Schedule)" << endl;
+		}
+	}
 
 	size_t total_overfull_reads = 0, total_overfull_writes = 0;
 	size_t planes_with_overfull_work = 0;

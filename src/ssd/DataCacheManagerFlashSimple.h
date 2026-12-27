@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <list>
+#include <deque>
 #include <queue>
 #include <unordered_map>
 #include "../nvm_chip/FlashMemory/FlashTypes.h"
@@ -109,7 +110,7 @@ namespace SSD_Components
 		 * retry is left at the front rather than skipped past, so a later,
 		 * smaller arrival can never cut ahead of an earlier one still
 		 * waiting. */
-		std::queue<UserRequest*> deferred_write_requests_;
+		std::deque<UserRequest*> deferred_write_requests_;
 		void retryDeferredWriteRequests();
 
 		bool sram_channel_is_busy = false;
@@ -127,8 +128,8 @@ namespace SSD_Components
 		 * either configured capacity, and if so, which one (`use_dram`). */
 		bool stagingFits(unsigned int bytes, unsigned int sram_used, unsigned int dram_used, bool& use_dram) const;
 		unsigned int stagingBytesReservedForRequest(const UserRequest* user_request) const;
-		static bool isBimodalLargeKvWriteAdmission(const UserRequest* user_request);
-		unsigned int bimodalLargeWriteStagingCapBytes() const;
+		static bool isLargeKvWriteStagingQuota(const UserRequest* user_request);
+		unsigned int largeWriteStagingQuotaBytes() const;
 		void releaseStagingReservationForWrite(NVMTransactionFlashWR* tr);
 	};
 }

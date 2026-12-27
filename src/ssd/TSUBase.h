@@ -365,6 +365,12 @@ protected:
 		}
 	}
 
+	bool writeTransactionReadyForDispatch(const NVMTransactionFlashWR* wr) const;
+	bool anyReadyWriteTargetsFreeDie(NVM::FlashMemory::FlashChip* chip,
+		Flash_Transaction_Queue* sourceQueue1, Flash_Transaction_Queue* sourceQueue2) const;
+	bool userWriteQueueHasReadyTransaction(Flash_Transaction_Queue& queue) const;
+	bool userReadQueueHasReadyTransaction(Flash_Transaction_Queue& queue) const;
+
 private:
 	bool transactionIsReady(NVMTransactionFlash* transaction)
 	{

@@ -245,6 +245,20 @@ namespace SSD_Components
 		{
 			flash_die_ID_type tryDie = static_cast<flash_die_ID_type>((startDie + i) % die_no_per_chip);
 			const ChipDieKey tryKey{targetChannel, targetChipID, tryDie};
+			const bool dieFree = _NVMController->IsDieAvailable(chip, tryDie);
+			if (!dieFree) {
+				if (transactionType == Transaction_Type::WRITE && !suspensionRequired) {
+					continue;
+				}
+				if (transactionType == Transaction_Type::READ) {
+					if (!suspensionRequired) {
+						continue;
+					}
+					if (!_NVMController->IsDieSuspendable(chip, tryDie)) {
+						continue;
+					}
+				}
+			}
 			auto dieIt = dieToPageToTr.find(tryKey);
 			if (dieIt == dieToPageToTr.end())
 				continue;
@@ -281,7 +295,7 @@ namespace SSD_Components
 				{
 					if (!(planeVector & (1u << tr->address.PlaneID)))
 					{
-						tr->suspendRequired = suspensionRequired;
+						tr->suspendRequired = suspensionRequired && !dieFree;
 						planeVector |= 1u << tr->address.PlaneID;
 						dispatch_slots.push_back(tr);
 						DEBUG(issueCntr++ << ": " << Simulator->Time() << " Issueing Transaction - Type:" << TRTOSTR(tr) << ", PPA:" << tr->PPA << ", LPA:" << tr->LPA << ", Channel: " << tr->address.ChannelID << ", Chip: " << tr->address.ChipID);
@@ -960,5 +974,46 @@ namespace SSD_Components
 			return;
 		}
 		batch_registry_.OnRequestCompleted(r);
+	}
+
+	bool TSUBase::writeTransactionReadyForDispatch(const NVMTransactionFlashWR* wr) const
+	{
+		return wr->RelatedRead == nullptr && !wr->StagingTransferPending;
+	}
+
+	bool TSUBase::anyReadyWriteTargetsFreeDie(NVM::FlashMemory::FlashChip* chip,
+		Flash_Transaction_Queue* sourceQueue1, Flash_Transaction_Queue* sourceQueue2) const
+	{
+		auto scan_queue = [&](Flash_Transaction_Queue* q) -> bool {
+			if (q == nullptr) {
+				return false;
+			}
+			for (NVMTransactionFlash* tr : *q) {
+				if (tr->type != Transaction_Type::WRITE) {
+					continue;
+				}
+				NVMTransactionFlashWR* wr = static_cast<NVMTransactionFlashWR*>(tr);
+				if (!writeTransactionReadyForDispatch(wr)) {
+					continue;
+				}
+				if (_NVMController->IsDieAvailable(chip, tr->address.DieID)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		return scan_queue(sourceQueue1) || scan_queue(sourceQueue2);
+	}
+	bool TSUBase::userWriteQueueHasReadyTransaction(Flash_Transaction_Queue& queue) const
+	{
+		for (NVMTransactionFlash* tr : queue) {
+			if (tr->type != Transaction_Type::WRITE) continue;
+			if (writeTransactionReadyForDispatch(static_cast<NVMTransactionFlashWR*>(tr))) return true;
+		}
+		return false;
+	}
+	bool TSUBase::userReadQueueHasReadyTransaction(Flash_Transaction_Queue& queue) const
+	{
+		return !queue.empty();
 	}
 }
