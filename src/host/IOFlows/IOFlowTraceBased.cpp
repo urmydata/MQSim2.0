@@ -240,7 +240,11 @@ HostIORequest *IOFlowTraceBased::GenerateNextRequest()
 		request->Start_LBA = start_lsa_on_device + request->Start_LBA % (end_lsa_on_device - start_lsa_on_device);
 	}
 
-	request->Arrival_time = time_offset + Simulator->Time();
+	/* GENERATE_REQUEST events are scheduled at (time_offset + trace_ts). When this
+	 * handler runs, Simulator->Time() is already that absolute instant — adding
+	 * time_offset again double-counts on trace replay and makes completion_ns <
+	 * arrival_ns (unsigned end_to_end wrap). */
+	request->Arrival_time = Simulator->Time();
 	STAT_generated_request_count++;
 
 	if (!sidecar_rows_.empty()) {

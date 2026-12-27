@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -23,14 +24,15 @@ from convert_mooncake_trace import DEFAULT_INPUT, resolve_input  # noqa: E402
 REPO_ROOT = PKG_ROOT.parent.parent
 DEFAULT_MQSIM = REPO_ROOT / "MQSim"
 CONFIGS = PKG_ROOT / "configs"
+REGISTRY_PATH = PKG_ROOT / "generated" / ".run_registry.json"
+LEGACY_RUNS = PKG_ROOT / "generated" / "runs"
 
 TRACE_GEOMETRY_VERSION = "p1-256plane-v1"
-# Arrival timestamps use ts_ms*1e6/time_scale. Lower => denser load (higher Read BW).
 TIME_SCALE = {"non_ec": 0.12, "ec": 0.65}
 
-# Layout file seeds ~95% watermark occupancy (§2.2); workload XML carries the same target.
 INITIAL_OCCUPANCY_BY_REGIME = {"ne": "90", "ec": "90"}
 MIN_MAPPED_FRAC_PCT = 90.0
+RELEASE_MAX_REQUESTS = 3000
 
 
 @dataclass(frozen=True)
@@ -69,23 +71,109 @@ def render_template(text: str, mapping: dict[str, str]) -> str:
     return out
 
 
-def trace_engine_stamp(
+def git_commit_sha() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=REPO_ROOT,
+            text=True,
+        ).strip()
+        return out if out else "unknown"
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return "unknown"
+
+
+def input_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def trace_engine_stamp_payload(
     input_path: Path,
     *,
     max_requests: int,
     watermark_frac: float,
     trim_on: bool,
-) -> str:
-    digest = hashlib.sha256(input_path.read_bytes()).hexdigest()
-    payload = {
-        "input_sha256": digest,
+    time_scale: dict[str, float] | None = None,
+) -> dict:
+    return {
+        "input_sha256": input_sha256(input_path),
         "max_requests": max_requests,
         "watermark_frac": watermark_frac,
         "trim_on": trim_on,
-        "time_scale": TIME_SCALE,
+        "time_scale": time_scale if time_scale is not None else TIME_SCALE,
         "geometry_version": TRACE_GEOMETRY_VERSION,
     }
-    return json.dumps(payload, sort_keys=True) + "\n"
+
+
+def trace_stamp_hash(payload: dict) -> str:
+    blob = json.dumps(payload, sort_keys=True).encode()
+    return hashlib.sha256(blob).hexdigest()[:12]
+
+
+def classify_run_tag(*, max_requests: int, reproducer: bool, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    if reproducer:
+        return "reproducer"
+    if max_requests < RELEASE_MAX_REQUESTS:
+        return "smoke"
+    return "release"
+
+
+def load_registry() -> list[dict]:
+    if not REGISTRY_PATH.is_file():
+        return []
+    return json.loads(REGISTRY_PATH.read_text())
+
+
+def save_registry(entries: list[dict]) -> None:
+    REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REGISTRY_PATH.write_text(json.dumps(entries, indent=2) + "\n")
+
+
+def register_run_root(path: Path, *, commit: str, run_tag: str, stamp_hash: str) -> None:
+    entries = [e for e in load_registry() if e.get("path") != str(path)]
+    entries.append(
+        {
+            "path": str(path),
+            "git_commit": commit,
+            "run_tag": run_tag,
+            "trace_stamp_hash": stamp_hash,
+        }
+    )
+    save_registry(entries)
+
+
+def assert_release_lane_clean(commit: str, stamp_hash: str, run_tag: str) -> None:
+    if run_tag != "release":
+        return
+    for e in load_registry():
+        if e.get("git_commit") != commit or e.get("trace_stamp_hash") != stamp_hash:
+            continue
+        if e.get("run_tag") in ("smoke", "reproducer"):
+            raise SystemExit(
+                f"error: refuse release runs — directory lane was used for "
+                f"{e.get('run_tag')} at {e.get('path')}. "
+                "Use a fresh generated root or remove registry entry."
+            )
+
+
+def runs_suite_root(
+    generated: Path,
+    *,
+    commit: str,
+    run_tag: str,
+    stamp_hash: str,
+) -> Path:
+    return generated / "runs" / commit[:12] / run_tag / stamp_hash
+
+
+def retire_legacy_runs() -> None:
+    if LEGACY_RUNS.is_dir():
+        legacy = LEGACY_RUNS.parent / "runs_legacy_mixed"
+        if legacy.exists():
+            shutil.rmtree(legacy)
+        LEGACY_RUNS.rename(legacy)
 
 
 def ensure_traces(
@@ -95,16 +183,18 @@ def ensure_traces(
     *,
     watermark_frac: float = 0.70,
     trim_on: bool = True,
-) -> None:
-    import shutil
-
+    time_scale: dict[str, float] | None = None,
+) -> dict:
+    scales = time_scale if time_scale is not None else TIME_SCALE
     stamp = generated / ".trace_engine_stamp"
-    desired = trace_engine_stamp(
+    payload = trace_engine_stamp_payload(
         input_path,
         max_requests=max_requests,
         watermark_frac=watermark_frac,
         trim_on=trim_on,
+        time_scale=scales,
     )
+    desired = json.dumps(payload, sort_keys=True) + "\n"
     if not stamp.is_file() or stamp.read_text() != desired:
         for mode in ("non_ec", "ec"):
             d = generated / f"p1_{mode}"
@@ -123,8 +213,17 @@ def ensure_traces(
             max_requests=max_requests,
             trim_on=trim_on,
             watermark_frac=watermark_frac,
-            time_scale=TIME_SCALE[mode],
+            time_scale=scales[mode],
         )
+    return payload
+
+
+def parse_flow_counts(stdout: str) -> dict[str, int | None]:
+    gen = svc = None
+    m = re.search(r"total requests generated:\s*(\d+)\s+total requests serviced:\s*(\d+)", stdout)
+    if m:
+        gen, svc = int(m.group(1)), int(m.group(2))
+    return {"generated": gen, "serviced": svc}
 
 
 def run_one(
@@ -132,33 +231,33 @@ def run_one(
     regime_key: str,
     ablation: Ablation,
     *,
-    generated: Path,
+    suite_root: Path,
+    suite_meta: dict,
     dry_run: bool,
     timeout: int,
     cmd_suspension: str | None = None,
 ) -> dict:
     mode, ssd_tpl_name = REGIMES[regime_key]
-    trace_dir = generated / f"p1_{mode}"
-    run_dir = generated / "runs" / f"{regime_key}_{ablation.name}"
+    trace_dir = Path(suite_meta["generated_root"]) / f"p1_{mode}"
+    run_dir = suite_root / f"{regime_key}_{ablation.name}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     layout = trace_dir / "preconditioning_layout.txt"
-    ssd_tpl = (CONFIGS / ssd_tpl_name).read_text()
-    wl_tpl = (CONFIGS / "workload_trace.xml").read_text()
-    precond = True
-    use_layout_file = True
     if not layout.is_file():
         raise FileNotFoundError(f"preconditioning layout required: {layout}")
+
+    ssd_tpl = (CONFIGS / ssd_tpl_name).read_text()
+    wl_tpl = (CONFIGS / "workload_trace.xml").read_text()
     ssd_xml = render_template(
         ssd_tpl,
         {
             "ENABLE_BIMODAL_PLACEMENT": bool_xml(ablation.bimodal),
             "ENABLE_BATCH_STRAGGLER_TSU": bool_xml(ablation.batch_straggler),
-            "ENABLE_PERSISTENT_FDP": bool_xml(ablation.idea3),
             "ENABLE_DEFERRED_TRIM": bool_xml(ablation.idea3),
             "ENABLE_PROACTIVE_ZEROCOPY_ERASE": bool_xml(ablation.idea3),
-            "ENABLED_PRECONDITIONING": bool_xml(precond),
-            "PRECONDITIONING_LAYOUT_FILE": str(layout.resolve()) if use_layout_file else "",
+            "ENABLE_PERSISTENT_FDP": bool_xml(ablation.idea3),
+            "ENABLED_PRECONDITIONING": bool_xml(True),
+            "PRECONDITIONING_LAYOUT_FILE": str(layout.resolve()),
         },
     )
     wl_xml = render_template(
@@ -178,11 +277,14 @@ def run_one(
         )
     (run_dir / "ssdconfig.xml").write_text(ssd_xml)
     (run_dir / "workload.xml").write_text(wl_xml)
+    (run_dir / "run_stamp.json").write_text(json.dumps({**suite_meta, "regime": regime_key, "ablation": ablation.name}, indent=2) + "\n")
 
     meta = {
         "regime": regime_key,
         "ablation": ablation.name,
         "mode": mode,
+        "run_dir": str(run_dir),
+        "stamp": suite_meta,
         "flags": {
             "bimodal": ablation.bimodal,
             "batch_straggler": ablation.batch_straggler,
@@ -217,6 +319,7 @@ def run_one(
     if m:
         mapped_pct = float(m.group(2))
     meta["mapped_frac_pct"] = mapped_pct
+    meta.update(parse_flow_counts(proc.stdout))
     ok = proc.returncode == 0
     if ok and mapped_pct is not None and mapped_pct < MIN_MAPPED_FRAC_PCT:
         ok = False
@@ -232,20 +335,34 @@ def main() -> int:
     ap.add_argument("--mqsim", type=Path, default=DEFAULT_MQSIM)
     ap.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     ap.add_argument("--generated", type=Path, default=PKG_ROOT / "generated")
-    ap.add_argument("--max-requests", type=int, default=3000)
+    ap.add_argument("--max-requests", type=int, default=RELEASE_MAX_REQUESTS)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--only", help="Run one config: e.g. ne_B0 or ec_full")
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument(
+        "--run-tag",
+        choices=("release", "smoke", "reproducer"),
+        default=None,
+        help="Lane tag (default: infer from max-requests and GARBAGE env)",
+    )
+    ap.add_argument(
         "--cmd-suspension",
         choices=("PROGRAM_ERASE", "ERASE", "NONE", "PROGRAM"),
         default=None,
-        help="Override <CMD_Suspension_Support> in generated ssdconfig.xml",
     )
+    ap.add_argument(
+        "--retire-legacy-runs",
+        action="store_true",
+        help="Move generated/runs to runs_legacy_mixed before running",
+    )
+    ap.add_argument("--time-scale-ne", type=float, default=None)
+    ap.add_argument("--time-scale-ec", type=float, default=None)
     args = ap.parse_args()
 
     generated = args.generated.resolve()
     generated.mkdir(parents=True, exist_ok=True)
+    if args.retire_legacy_runs:
+        retire_legacy_runs()
 
     try:
         inp = resolve_input(args.input)
@@ -257,35 +374,79 @@ def main() -> int:
         print(f"error: MQSim binary not found: {args.mqsim}", file=sys.stderr)
         return 2
 
-    ensure_traces(generated, inp, args.max_requests)
+    reproducer = bool(os.environ.get("MQSIM_KV_SEED_MAPPED_GARBAGE_ALL"))
+    run_tag = classify_run_tag(
+        max_requests=args.max_requests,
+        reproducer=reproducer,
+        explicit=args.run_tag,
+    )
+    commit = git_commit_sha()
+    ts_override = None
+    if args.time_scale_ne is not None or args.time_scale_ec is not None:
+        ts_override = {
+            "non_ec": args.time_scale_ne if args.time_scale_ne is not None else TIME_SCALE["non_ec"],
+            "ec": args.time_scale_ec if args.time_scale_ec is not None else TIME_SCALE["ec"],
+        }
+    stamp_payload = ensure_traces(
+        generated, inp, args.max_requests, time_scale=ts_override
+    )
+    stamp_hash = trace_stamp_hash(stamp_payload)
 
-    manifest: list[dict] = []
+    assert_release_lane_clean(commit, stamp_hash, run_tag)
+
+    suite_root = runs_suite_root(
+        generated, commit=commit, run_tag=run_tag, stamp_hash=stamp_hash
+    )
+    if run_tag == "release" and suite_root.exists():
+        shutil.rmtree(suite_root)
+    suite_root.mkdir(parents=True, exist_ok=True)
+    register_run_root(suite_root, commit=commit, run_tag=run_tag, stamp_hash=stamp_hash)
+
+    suite_meta = {
+        "git_commit": commit,
+        "run_tag": run_tag,
+        "max_requests": args.max_requests,
+        "trace_engine_stamp": stamp_payload,
+        "trace_stamp_hash": stamp_hash,
+        "generated_root": str(generated),
+        "reproducer_env": reproducer,
+        "cmd_suspension_override": args.cmd_suspension,
+    }
+    (suite_root / "suite_stamp.json").write_text(json.dumps(suite_meta, indent=2) + "\n")
+
+    manifest_runs: list[dict] = []
     for regime_key in REGIMES:
         for ab in ABLATIONS:
             tag = f"{regime_key}_{ab.name}"
             if args.only and args.only != tag:
                 continue
             print(f"=== {tag} ===", flush=True)
-            manifest.append(
+            manifest_runs.append(
                 run_one(
                     args.mqsim,
                     regime_key,
                     ab,
-                    generated=generated,
+                    suite_root=suite_root,
+                    suite_meta=suite_meta,
                     dry_run=args.dry_run,
                     timeout=args.timeout,
                     cmd_suspension=args.cmd_suspension,
                 )
             )
 
+    manifest = {
+        "suite": suite_meta,
+        "runs_root": str(suite_root),
+        "runs": manifest_runs,
+    }
     manifest_path = generated / "phase1_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"Wrote {manifest_path} ({len(manifest)} configs)")
-    failed = [m for m in manifest if m.get("status") == "failed"]
+    print(f"Wrote {manifest_path} ({len(manifest_runs)} configs) -> {suite_root}")
+    failed = [m for m in manifest_runs if m.get("status") == "failed"]
     if failed:
-        print(f"PHASE1_DONE failed ({len(failed)} of {len(manifest)} runs)", flush=True)
+        print(f"PHASE1_DONE failed ({len(failed)} of {len(manifest_runs)} runs)", flush=True)
         return 1
-    print(f"PHASE1_DONE ok ({len(manifest)} runs)", flush=True)
+    print(f"PHASE1_DONE ok ({len(manifest_runs)} runs)", flush=True)
     return 0
 
 
