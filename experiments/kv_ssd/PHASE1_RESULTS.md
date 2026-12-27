@@ -206,6 +206,30 @@ The **Read_BW > 100 MB/s** guard cannot pass at this `time_scale` without violat
 
 Completed batches **N=1851**, batch **p99 ≈ 8137 ms**. Representative slow batch **#189** (~16.1 s): host queue p99 **1 µs** vs device_response p99 **≈ batch latency** → tail is **device-side** (flash program/erase, GC, suspend), not NVMe admission backlog. MQSim serviced **157690/157690** requests on this run.
 
+## Circular-wait graph at quiescence (`ne_I1`, full trace, post staging/TSU fixes)
+
+Artifact: `experiments/kv_ssd/generated/quiescence_wait_graph.txt` (written on quiescent-lost flows when bimodal is on).
+
+**Verdict: circular wait confirmed** with an additional **TSU scheduling wedge**:
+
+| Hypothesis | Result |
+|---|---|
+| (a) 128 pinned staging entries waiting on NAND on dies reserved by stuck SWA? | **Yes.** All `staging_pool_entries=128` at full 2 MiB; most list `die_reserved_by=<kvUserRequestId>` matching incomplete `swa_die_reserved_` owners (e.g. reqs `14083`–`14227` at `pagesPlaced` 47–299 / `pagesTotal` 361). `staging_pending=0`, `phys_det=1` on every entry → memory staging done, **occupancy released only on PHY** (B0 semantics). |
+| (b) Deferred SWA hosts waiting on staging while dies reserved? | **Yes.** `deferred_write_requests=226` at quiescence; NVMe `CanAcceptMoreUserIO=FALSE`, `Submission_backlog≈65k`, `InProgressRequests=256`. |
+| (c) Single SWA object ≫ 2 MiB pool? | **Yes.** `pagesTotal=361` × 16 KiB ≈ **5.6 MiB** per object (trace SWA up to ~8.59 MiB); requires chunked admission. |
+
+**New wedge (2025-12-27 run):** `HasOutstandingPhysicalWork=YES` while the sim event queue is empty → user writes still in TSU/PHY queues with **no further scheduling events**. Bimodal-only `TSU::RetryPendingTransactions()` from write-staging PHY/memory paths improves serviced count (~14k → **~28k**) but does **not** reach 157690/157690.
+
+**Structural fixes landed (B0 bit-exact path unchanged):**
+
+- Large SWA admission capped to **1/8** of `Write_Staging_SRAM_Capacity` per host request per pass.
+- On PHY staging release: **retry deferred before NVMe fetch** (bimodal); `releaseStagingReservationForWrite` helper.
+- `OnKvUserRequestCompleted`: do not tear down partial SWA placement (`pagesPlaced < pagesTotal`).
+- Bimodal `RetryPendingTransactions` nudge from `tryBroadcastFreeSlotAvailableInCache`.
+- Quiescence **wait-for graph** dumps (AMU die/placement + staging pins + waiting host writes).
+
+**Rejected again:** staging release on memory ACK (bimodal) → `NO_LPA` at ~25% trace; multi-pass deferred retry in one PHY handler → `logic_error` duplicate TSU queue insert.
+
 ## Diagnosis: `ne_I1` admission deadlock (write staging, post-`e56c17d`)
 
 **Evidence (forensics on quiescence, SWA-only build, full trace):** **17848/157690** serviced; **Submission_backlog≈65525**; **10** `Waiting_user_requests` / **10** `InProgressRequests`; **CanAcceptMoreUserIO=FALSE**; **parked overfull=0**; **CMT/barrier waiters=0**.

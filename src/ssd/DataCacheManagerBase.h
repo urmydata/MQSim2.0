@@ -2,6 +2,7 @@
 #define DATACACHEMANAGERBASE_H
 
 #include <vector>
+#include <ostream>
 #include "../sim/SimObject.h"
 #include "CachingMode.h"
 #include "HostInterfaceBase.h"
@@ -56,6 +57,7 @@ namespace SSD_Components
 		}
 		void NotifyKvUserRequestArrived(UserRequest* request);
 		void NotifyKvUserRequestCompleted(UserRequest* request);
+		virtual void DumpStagingWaitGraph(std::ostream& out) const { (void)out; }
 	protected:
 		HostInterfaceBase* host_interface;
 		NVMFirmware* nvm_firmware;

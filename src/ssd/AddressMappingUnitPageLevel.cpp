@@ -11,6 +11,7 @@
 #include "DeviceParameterSet.h"
 #include "GCAndWLUnitBase.h"
 #include "../utils/LogicalAddressPartitioningUnit.h"
+#include <iostream>
 
 namespace SSD_Components
 {
@@ -3623,10 +3624,15 @@ namespace SSD_Components
 			return;
 		}
 		auto it = swa_request_placement_.find(request->ID);
-		if (it != swa_request_placement_.end()) {
-			releaseSwaDieReservation(it->second, request->ID);
-			clearSwaRequestState(request->ID);
+		if (it == swa_request_placement_.end()) {
+			return;
 		}
+		const SwaRequestPlacement& place = it->second;
+		if (place.pagesTotal > 0 && place.pagesPlaced < place.pagesTotal) {
+			return;
+		}
+		releaseSwaDieReservation(place, request->ID);
+		clearSwaRequestState(request->ID);
 	}
 
 	void AddressMappingUnitPageLevel::planKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction)
@@ -3712,6 +3718,44 @@ namespace SSD_Components
 				releaseSwaDieReservation(place, reqId);
 			}
 			clearSwaRequestState(reqId);
+		}
+	}
+
+	io_request_id_type AddressMappingUnitPageLevel::LookupSwaDieReservationOwner(const SwaDieReservationKey& key) const
+	{
+		auto it = swa_die_reserved_.find(key);
+		return it == swa_die_reserved_.end() ? io_request_id_type{} : it->second;
+	}
+
+	void AddressMappingUnitPageLevel::DumpBimodalStagingWaitGraph(std::ostream& out) const
+	{
+		if (!DeviceParameterSet::Enable_Bimodal_Placement) {
+			out << "(bimodal placement disabled — no SWA die graph)\n";
+			return;
+		}
+		out << "### Die reservations (swa_die_reserved_)\n";
+		for (const auto& entry : swa_die_reserved_) {
+			const SwaDieReservationKey& k = entry.first;
+			const io_request_id_type& owner = entry.second;
+			auto pit = swa_request_placement_.find(owner);
+			out << "  die ch=" << (unsigned)k.ChannelID << " chip=" << (unsigned)k.ChipID
+				<< " die=" << (unsigned)k.DieID << " -> owner_req=" << owner;
+			if (pit != swa_request_placement_.end()) {
+				const auto& p = pit->second;
+				out << " pagesPlaced=" << p.pagesPlaced << " pagesTotal=" << p.pagesTotal
+					<< " dieReserved=" << (p.dieReserved ? "yes" : "no");
+			}
+			out << "\n";
+		}
+		out << "### SWA placement state (incomplete)\n";
+		for (const auto& entry : swa_request_placement_) {
+			const auto& p = entry.second;
+			if (p.pagesTotal > 0 && p.pagesPlaced < p.pagesTotal) {
+				out << "  req=" << entry.first << " pagesPlaced=" << p.pagesPlaced
+					<< " pagesTotal=" << p.pagesTotal << " dieReserved=" << (p.dieReserved ? "yes" : "no")
+					<< " die ch=" << (unsigned)p.ChannelID << " chip=" << (unsigned)p.ChipID
+					<< " die=" << (unsigned)p.DieID << "\n";
+			}
 		}
 	}
 

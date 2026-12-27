@@ -1,6 +1,7 @@
 #ifndef ADDRESSMAPPINGUNITBASE_H
 #define ADDRESSMAPPINGUNITBASE_H
 
+#include <ostream>
 #include <utility>
 #include "../sim/SimObject.h"
 #include "../nvm_chip/FlashMemory/PhysicalPageAddress.h"
@@ -245,6 +246,8 @@ namespace SSD_Components
 		 * Summed across every stream's domain. Read-only diagnostic; units with
 		 * no such structures (Hybrid, ZNS) return 0. */
 		virtual size_t TotalBarrierAndCmtWaiterCount() const = 0;
+		/* Read-only quiescence wait-for graph (bimodal SWA / staging deadlock). */
+		virtual void DumpBimodalStagingWaitGraph(std::ostream& out) const { (void)out; }
 		/* Stage B2 physical-quiescence barrier.  Device-wide convenience
 		 * wrapper over HasOverfullPendingTransactions above, looping every
 		 * (channel,chip,die,plane) using this unit's own already-stored

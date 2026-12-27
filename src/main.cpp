@@ -4,6 +4,7 @@
 #include <ctime>
 #include <string>
 #include <cstring>
+#include <filesystem>
 #include "ssd/SSD_Defs.h"
 #include "ExecutionParameterSet.h"
 #include "ssd/SSDDevice.h"
@@ -18,6 +19,11 @@
 #include "ssd/DeviceParameterSet.h"
 #include "ssd/PslcCapacityModel.h"
 #include "nvm_chip/FlashMemory/FlashParameterSet.h"
+#include "ssd/HostInterfaceBase.h"
+#include "ssd/FTL.h"
+#include "ssd/AddressMappingUnitPageLevel.h"
+#include "ssd/DataCacheManagerFlashSimple.h"
+#include "ssd/HostInterfaceNVMe.h"
 
 using namespace std;
 
@@ -313,6 +319,77 @@ std::vector<std::vector<IOFlowParameterSet*>*>* read_workload_definitions(const 
 
 static size_t PrintQuiescenceDiagnostics(StorageSubsystem* ss);
 
+static void PrintBimodalWaitForGraph(StorageSubsystem* ss, const std::string& output_path)
+{
+	SSD_Components::HostInterfaceBase* hi = ss->GetHostInterface();
+	SSDDevice* dev = dynamic_cast<SSDDevice*>(ss);
+	if (hi == nullptr || dev == nullptr) {
+		return;
+	}
+	SSD_Components::FTL* ftl = dynamic_cast<SSD_Components::FTL*>(dev->GetFirmware());
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(std::filesystem::path(output_path).parent_path(), ec);
+	}
+	std::ofstream out(output_path);
+	if (!out) {
+		cout << "Wait-for graph: could not open " << output_path << endl;
+		return;
+	}
+	out << "## Bimodal wait-for graph (quiescence)\n";
+	if (ftl != nullptr && ftl->Address_Mapping_Unit != nullptr) {
+		ftl->Address_Mapping_Unit->DumpBimodalStagingWaitGraph(out);
+	}
+	SSD_Components::DataCacheManagerBase* cache = hi->GetDataCacheManager();
+	if (cache != nullptr) {
+		cache->DumpStagingWaitGraph(out);
+	}
+	out << "### Stuck / waiting host writes (NVMe)\n";
+	SSD_Components::InputStreamManagerNVMe* mgr = dynamic_cast<SSD_Components::InputStreamManagerNVMe*>(hi->GetInputStreamManager());
+	size_t stuck_large = 0;
+	if (mgr != nullptr) {
+		for (size_t stream_id = 0; stream_id < mgr->GetInputStreamCount(); stream_id++) {
+			SSD_Components::InputStreamNVMe* stream = dynamic_cast<SSD_Components::InputStreamNVMe*>(
+				mgr->GetInputStream((stream_id_type)stream_id));
+			if (stream == nullptr) {
+				continue;
+			}
+			for (SSD_Components::UserRequest* req : stream->Waiting_user_requests) {
+				const size_t txn_remain = req->transactionList.size();
+				const bool large_swa = req->type == SSD_Components::UserRequestType::WRITE
+					&& req->kvSizeClass == SSD_Components::KvSizeClass::SWA;
+				if (large_swa && txn_remain > 1) {
+					stuck_large++;
+				}
+				out << "  waiting id=" << req->ID << " kv_class=" << (int)req->kvSizeClass
+					<< " size_bytes=" << req->sizeInByte << " txn_remain=" << txn_remain
+					<< " sectorsServicedInCache=" << req->sectorsServicedInCache
+					<< " waits_on=";
+				if (txn_remain == req->sizeInByte / SECTOR_SIZE_IN_BYTE || req->sectorsServicedInCache == 0) {
+					out << "STAGING_FULL_OR_CAP";
+				} else {
+					out << "STAGING_PARTIAL";
+				}
+				if (!ftl->Address_Mapping_Unit) {
+					out << "\n";
+					continue;
+				}
+				auto* amu = dynamic_cast<SSD_Components::AddressMappingUnitPageLevel*>(ftl->Address_Mapping_Unit);
+				if (amu != nullptr) {
+					out << " (see SWA placement dump above for req=" << req->ID << ")";
+				}
+				out << "\n";
+			}
+		}
+	}
+	out << "### Hypothesis (a)-(c) notes\n";
+	out << "  (c) max_object_bytes ~8.59MiB >> staging_pool="
+		<< DeviceParameterSet::Write_Staging_SRAM_Capacity << " — objects require chunked admission.\n";
+	out << "  stuck_multi_page_swa_waiting=" << stuck_large << "\n";
+	out.close();
+	cout << "Wrote bimodal wait-for graph to " << output_path << endl;
+}
+
 void collect_results(StorageSubsystem* ss, HostSystem& host, const char* output_file_path)
 {
 	Utils::XmlWriter xmlwriter;
@@ -514,6 +591,15 @@ void collect_results(StorageSubsystem* ss, HostSystem& host, const char* output_
 	}
 	if (!incomplete_flows.empty()) {
 		const size_t host_backlog = PrintQuiescenceDiagnostics(ss);
+		if (DeviceParameterSet::Enable_Bimodal_Placement) {
+			const std::string graph_path = "/workspace/experiments/kv_ssd/generated/quiescence_wait_graph.txt";
+			PrintBimodalWaitForGraph(ss, graph_path);
+			if (SSD_Components::DataCacheManagerBase* cache = ss->GetHostInterface()->GetDataCacheManager()) {
+				cout << "--- staging wait-for graph (stdout) ---" << endl;
+				cache->DumpStagingWaitGraph(cout);
+				cout << "--- end staging graph ---" << endl;
+			}
+		}
 		if (host_backlog > 0) {
 			cout << "ERROR: Host-interface deadlock: " << host_backlog
 				<< " NVMe command(s) fetched into Submission_backlog were never admitted while the "
@@ -597,6 +683,7 @@ static size_t PrintQuiescenceDiagnostics(StorageSubsystem* ss)
 			"detailed per-plane accounting is not available for it." << endl;
 		return host_backlog;
 	}
+	cout << "  HasOutstandingPhysicalWork: " << (ftl->HasOutstandingPhysicalWork() ? "YES" : "NO") << endl;
 
 	size_t total_overfull_reads = 0, total_overfull_writes = 0;
 	size_t planes_with_overfull_work = 0;

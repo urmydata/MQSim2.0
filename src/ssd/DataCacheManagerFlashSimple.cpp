@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <stdexcept>
 #include "../sim/Engine.h"
 #include "../nvm_chip/NVM_Types.h"
@@ -7,6 +8,10 @@
 #include "FTL.h"
 #include "TSUBase.h"
 #include "AddressMappingUnitBase.h"
+#include "AddressMappingUnitPageLevel.h"
+#include "DeviceParameterSet.h"
+#include "KvWorkloadHints.h"
+#include <ostream>
 
 namespace SSD_Components
 {
@@ -133,6 +138,12 @@ namespace SSD_Components
 
 	void DataCacheManagerFlashSimple::tryBroadcastFreeSlotAvailableInCache(stream_id_type streamId)
 	{
+		if (DeviceParameterSet::Enable_Bimodal_Placement) {
+			/* Staging backpressure can idle the event queue while user writes
+			 * still sit in TSU chip queues; nudge scheduling whenever capacity
+			 * may have changed. */
+			static_cast<FTL*>(nvm_firmware)->TSU->RetryPendingTransactions();
+		}
 		if (wasUnderBackpressure && CanAcceptMoreUserIO()) {
 			wasUnderBackpressure = false;
 			BroadcastFreeSlotAvailableInCache(streamId);
@@ -215,6 +226,90 @@ namespace SSD_Components
 		DataCacheFlash* cache = per_stream_cache[stream_id];
 		if (cache->Exists(stream_id, lpa)) {
 			cache->RemoveSectorsOrSlot(stream_id, lpa, sectors_being_deallocated);
+		}
+	}
+
+	bool DataCacheManagerFlashSimple::isBimodalLargeKvWriteAdmission(const UserRequest* user_request)
+	{
+		if (!DeviceParameterSet::Enable_Bimodal_Placement || user_request->type != UserRequestType::WRITE) {
+			return false;
+		}
+		if (user_request->kvSizeClass == KvSizeClass::CSA) {
+			return false;
+		}
+		return user_request->sizeInByte > DeviceParameterSet::SWA_Size_Threshold_Bytes;
+	}
+
+	unsigned int DataCacheManagerFlashSimple::bimodalLargeWriteStagingCapBytes() const
+	{
+		/* At most 1/8 of the device-wide staging pool per large SWA host request,
+		 * so several multi-megabyte objects can share the 2 MiB pool without one
+		 * admission pass consuming every slot before NAND completes. */
+		const unsigned int page_bytes = sector_no_per_page * SECTOR_SIZE_IN_BYTE;
+		const unsigned int cap = write_staging_sram_capacity_bytes / 8;
+		return cap >= page_bytes ? cap : page_bytes;
+	}
+
+	void DataCacheManagerFlashSimple::releaseStagingReservationForWrite(NVMTransactionFlashWR* tr)
+	{
+		auto it = staging_pool_of_transaction.find(tr);
+		if (it == staging_pool_of_transaction.end()) {
+			return;
+		}
+		unsigned int bytes = tr->dataAndMetadataSizeInByte;
+		if (it->second) {
+			staging_dram_occupied_bytes = (staging_dram_occupied_bytes >= bytes)
+				? staging_dram_occupied_bytes - bytes : 0;
+		} else {
+			staging_sram_occupied_bytes = (staging_sram_occupied_bytes >= bytes)
+				? staging_sram_occupied_bytes - bytes : 0;
+		}
+		staging_pool_of_transaction.erase(it);
+	}
+
+	unsigned int DataCacheManagerFlashSimple::stagingBytesReservedForRequest(const UserRequest* user_request) const
+	{
+		unsigned int sum = 0;
+		for (const auto& entry : staging_pool_of_transaction) {
+			if (entry.first->userIORequest == user_request) {
+				sum += entry.first->dataAndMetadataSizeInByte;
+			}
+		}
+		return sum;
+	}
+
+	void DataCacheManagerFlashSimple::DumpStagingWaitGraph(std::ostream& out) const
+	{
+		out << "### Write staging (TURNED_OFF)\n";
+		out << "sram_occupied_bytes=" << staging_sram_occupied_bytes
+			<< " dram_occupied_bytes=" << staging_dram_occupied_bytes
+			<< " staging_pool_entries=" << staging_pool_of_transaction.size()
+			<< " deferred_write_requests=" << deferred_write_requests_.size() << "\n";
+		AddressMappingUnitPageLevel* amu = dynamic_cast<AddressMappingUnitPageLevel*>(
+			static_cast<FTL*>(nvm_firmware)->Address_Mapping_Unit);
+		size_t idx = 0;
+		for (const auto& entry : staging_pool_of_transaction) {
+			NVMTransactionFlashWR* tr = entry.first;
+			io_request_id_type die_owner;
+			if (amu != nullptr) {
+				SwaDieReservationKey key{
+					tr->address.ChannelID, tr->address.ChipID, tr->address.DieID};
+				die_owner = amu->LookupSwaDieReservationOwner(key);
+			}
+			out << "  staging[" << idx++ << "] kv_req=" << tr->kvUserRequestId
+				<< " LPA=" << tr->LPA
+				<< " die=(" << (unsigned)tr->address.ChannelID << ","
+				<< (unsigned)tr->address.ChipID << ","
+				<< (unsigned)tr->address.DieID << ","
+				<< (unsigned)tr->address.PlaneID << ")"
+				<< " pool=" << (entry.second ? "DRAM" : "SRAM")
+				<< " staging_pending=" << (tr->StagingTransferPending ? 1 : 0)
+				<< " phys_det=" << (tr->physicalAddressDetermined ? 1 : 0)
+				<< " bytes=" << tr->dataAndMetadataSizeInByte;
+			if (!die_owner.empty()) {
+				out << " die_reserved_by=" << die_owner;
+			}
+			out << "\n";
 		}
 	}
 
@@ -342,6 +437,12 @@ namespace SSD_Components
 					bool use_dram;
 					if (!stagingFits(bytes, staging_sram_occupied_bytes, staging_dram_occupied_bytes, use_dram)) {
 						break; // stop admitting further transactions; preserves order
+					}
+					if (isBimodalLargeKvWriteAdmission(user_request)) {
+						const unsigned int cap = bimodalLargeWriteStagingCapBytes();
+						if (stagingBytesReservedForRequest(user_request) + bytes > cap) {
+							break;
+						}
 					}
 					staging_pool_of_transaction[tr] = use_dram;
 					/* Gates TSUBase::transactionIsReady until this transaction's
@@ -557,20 +658,16 @@ namespace SSD_Components
 				 * and let any admission backpressure that reservation caused
 				 * resume. */
 				NVMTransactionFlashWR* tr = static_cast<NVMTransactionFlashWR*>(transaction);
-				auto it = self->staging_pool_of_transaction.find(tr);
-				if (it != self->staging_pool_of_transaction.end()) {
-					unsigned int bytes = tr->dataAndMetadataSizeInByte;
-					if (it->second) {
-						self->staging_dram_occupied_bytes = (self->staging_dram_occupied_bytes >= bytes)
-							? self->staging_dram_occupied_bytes - bytes : 0;
-					} else {
-						self->staging_sram_occupied_bytes = (self->staging_sram_occupied_bytes >= bytes)
-							? self->staging_sram_occupied_bytes - bytes : 0;
-					}
-					self->staging_pool_of_transaction.erase(it);
+				self->releaseStagingReservationForWrite(tr);
+				if (DeviceParameterSet::Enable_Bimodal_Placement) {
+					/* Chunked large SWA writes must reclaim staging before new NVMe
+					 * fetches consume the freed slot (FIFO deferred queue). */
+					self->retryDeferredWriteRequests();
+					self->tryBroadcastFreeSlotAvailableInCache(transaction->Stream_id);
+				} else {
+					self->tryBroadcastFreeSlotAvailableInCache(transaction->Stream_id);
+					self->retryDeferredWriteRequests();
 				}
-				self->tryBroadcastFreeSlotAvailableInCache(transaction->Stream_id);
-				self->retryDeferredWriteRequests();
 				break;
 			}
 			case Caching_Mode::WRITE_CACHE:

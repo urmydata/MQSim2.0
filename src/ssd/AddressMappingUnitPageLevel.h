@@ -287,6 +287,9 @@ namespace SSD_Components
 		bool HasOverfullPendingTransactions(const NVM::FlashMemory::PhysicalPageAddress& plane_address) const override;
 		std::pair<size_t, size_t> OverfullPendingTransactionCounts(const NVM::FlashMemory::PhysicalPageAddress& plane_address) const override;
 		size_t TotalBarrierAndCmtWaiterCount() const override;
+		void DumpBimodalStagingWaitGraph(std::ostream& out) const override;
+		io_request_id_type LookupSwaDieReservationOwner(const SwaDieReservationKey& key) const;
+		void OnKvUserRequestCompleted(UserRequest* request) override;
 		// This device's own partition of its flash among the flows.  Every
 		// quantity the mapping domains are sized with comes from here, so that
 		// building another device cannot change what this one believes about its
@@ -367,7 +370,6 @@ namespace SSD_Components
 		void planKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction);
 		void commitKvLargeTierPagePlaced(NVMTransactionFlashWR* transaction);
 		void releaseSwaDieReservation(const SwaRequestPlacement& place, io_request_id_type request_id);
-		void OnKvUserRequestCompleted(UserRequest* request) override;
 	};
 
 }

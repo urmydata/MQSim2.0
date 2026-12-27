@@ -35,6 +35,7 @@ namespace SSD_Components
 		void SetupTriggers() override;
 		void DoWarmup(std::vector<Utils::WorkloadStatistics*> workload_stats) override;
 		bool CanAcceptMoreUserIO() override;
+		void DumpStagingWaitGraph(std::ostream& out) const override;
 		/* See DataCacheManagerBase::PurgeCachedWriteIfPresent's own
 		 * comment. */
 		void PurgeCachedWriteIfPresent(stream_id_type stream_id, LPA_type lpa, page_status_type sectors_being_deallocated) override;
@@ -125,6 +126,10 @@ namespace SSD_Components
 		 * returns whether `bytes` fits in SRAM or DRAM without exceeding
 		 * either configured capacity, and if so, which one (`use_dram`). */
 		bool stagingFits(unsigned int bytes, unsigned int sram_used, unsigned int dram_used, bool& use_dram) const;
+		unsigned int stagingBytesReservedForRequest(const UserRequest* user_request) const;
+		static bool isBimodalLargeKvWriteAdmission(const UserRequest* user_request);
+		unsigned int bimodalLargeWriteStagingCapBytes() const;
+		void releaseStagingReservationForWrite(NVMTransactionFlashWR* tr);
 	};
 }
 
