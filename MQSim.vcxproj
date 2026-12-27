@@ -92,6 +92,8 @@
     <ClCompile Include="src\ssd\SSDDevice.cpp" />
     <ClCompile Include="src\ssd\Stats.cpp" />
     <ClCompile Include="src\ssd\TSUBase.cpp" />
+    <ClCompile Include="src\ssd\BatchProgressTracker.cpp" />
+    <ClCompile Include="src\ssd\KvLayoutPreconditioning.cpp" />
     <ClCompile Include="src\ssd\TSUOutOfOrder.cpp" />
     <ClCompile Include="src\ssd\TSUPriorityOutOfOrder.cpp" />
     <ClCompile Include="src\ssd\UserRequest.cpp" />

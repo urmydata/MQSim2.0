@@ -54,8 +54,11 @@ namespace SSD_Components
 		if (r == nullptr || r->kvBatchId == 0) {
 			return;
 		}
-		BatchProgressTracker* b = Acquire(r->kvBatchId);
-		b->completedReadPages++;
+		auto it = batches_.find(r->kvBatchId);
+		if (it == batches_.end()) {
+			return;
+		}
+		it->second->completedReadPages++;
 	}
 
 	void BatchRegistry::OnRequestCompleted(UserRequest* r)
@@ -71,7 +74,7 @@ namespace SSD_Components
 		if (b->openRequests > 0) {
 			b->openRequests--;
 		}
-		if (b->openRequests == 0) {
+		if (b->openRequests == 0 && b->completedReadPages >= b->arrivedReadPages) {
 			delete b;
 			batches_.erase(it);
 		}

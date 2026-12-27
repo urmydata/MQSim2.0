@@ -75,6 +75,7 @@ unsigned int DeviceParameterSet::pSLC_Fold_Low_Watermark_Percent = 40;
 bool DeviceParameterSet::pSLC_Idle_Fold_Enabled = true;
 bool DeviceParameterSet::pSLC_Idle_Fold_Enabled_Seen = false;
 unsigned int DeviceParameterSet::pSLC_Foldback_Reserve_Blocks_Per_Plane = 2;
+bool DeviceParameterSet::Enable_Lazy_FDP_Write_Frontiers = false;
 bool DeviceParameterSet::Enable_Bimodal_Placement = false;
 unsigned int DeviceParameterSet::SWA_Size_Threshold_Bytes = 524288;
 unsigned int DeviceParameterSet::SWA_RUH_ID = 2;
@@ -739,7 +740,7 @@ void DeviceParameterSet::DeserializeFromXml(rapidxml::xml_node<> *node)
 		"ZNS_Blocks_Per_Zone", "ZNS_Max_Active_Resources", "ZNS_Max_Open_Resources",
 		"ZNS_Stripe_Channels", "ZNS_Stripe_Chips", "ZNS_Stripe_Dies", "ZNS_Stripe_Planes",
 		"ZNS_Zone_Append_Size_Limit_KB",
-		"Enable_Bimodal_Placement", "SWA_Size_Threshold_Bytes", "SWA_RUH_ID", "Bimodal_Load_Margin",
+		"Enable_Lazy_FDP_Write_Frontiers", "Enable_Bimodal_Placement", "SWA_Size_Threshold_Bytes", "SWA_RUH_ID", "Bimodal_Load_Margin",
 		"Preconditioning_Layout_File", "Enable_Persistent_FDP", "Enable_Deferred_TRIM",
 		"Enable_Proactive_ZeroCopy_Erase", "Enable_Batch_Straggler_TSU", "Straggler_Completion_Ratio",
 		"Straggler_Remaining_Pages", "Straggler_Max_Suspend_Count", "Straggler_Suspend_Threshold_ns",
@@ -846,6 +847,10 @@ void DeviceParameterSet::DeserializeFromXml(rapidxml::xml_node<> *node)
 				ZNS_Max_Active_Resources = (unsigned int)std::stoul(param->value());
 			} else if (strcmp(param->name(), "ZNS_Zone_Append_Size_Limit_KB") == 0) {
 				ZNS_Zone_Append_Size_Limit_KB = (unsigned int)std::stoul(param->value());
+			} else if (strcmp(param->name(), "Enable_Lazy_FDP_Write_Frontiers") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				Enable_Lazy_FDP_Write_Frontiers = (val != "FALSE" && val != "0");
 			} else if (strcmp(param->name(), "Enable_Bimodal_Placement") == 0) {
 				std::string val = param->value();
 				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
@@ -1301,6 +1306,14 @@ namespace
 
 void DeviceParameterSet::ValidateAndAbortOnError()
 {
+	if (Enable_Persistent_FDP && NVMeFDPMode != SSD_Components::RUHIsolationModes::PERSISTENTLY_ISOLATED)
+	{
+		std::cout << "ERROR: Enable_Persistent_FDP requires NVMeFDPMode=PERSISTENTLY_ISOLATED."
+			<< std::endl;
+		std::cout.flush();
+		std::exit(1);
+	}
+
 	/* Write-staging capacity floor.  A write's underlying flash transactions are
 	 * already segmented to at most one flash page each (existing behavior,
 	 * untouched here) -- so the combined SRAM+DRAM write-staging capacity only

@@ -188,6 +188,7 @@ public:
 	static unsigned int pSLC_Foldback_Reserve_Blocks_Per_Plane;
 
 	/* KV-Cache SSD ablation toggles (default off = baseline MQSim). */
+	static bool Enable_Lazy_FDP_Write_Frontiers;
 	static bool Enable_Bimodal_Placement;
 	static unsigned int SWA_Size_Threshold_Bytes;
 	static unsigned int SWA_RUH_ID;

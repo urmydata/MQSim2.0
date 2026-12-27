@@ -5,6 +5,7 @@
 #include <limits>
 #include "../sim/Engine.h"
 #include "AddressMappingUnitPageLevel.h"
+#include "FlashBlockManagerFDP.h"
 #include "TSUBase.h"
 #include "Stats.h"
 #include "DeviceParameterSet.h"
@@ -745,7 +746,7 @@ namespace SSD_Components
 			for (std::list<NVMTransaction*>::const_iterator it = transactionList.begin();
 				it != transactionList.end(); it++) {
 				if (((NVMTransactionFlash*)(*it))->physicalAddressDetermined) {
-					if (_ftl->TSU != nullptr) {
+					if (DeviceParameterSet::Enable_Batch_Straggler_TSU && _ftl->TSU != nullptr) {
 						_ftl->TSU->NotifyKvReadPageArrived(static_cast<NVMTransactionFlash*>(*it));
 					}
 					_ftl->TSU->SubmitTransaction(static_cast<NVMTransactionFlash*>(*it));
@@ -1490,6 +1491,83 @@ namespace SSD_Components
 			delete[] assigned_lpas[channel_cntr];
 		}
 		delete[] assigned_lpas;
+	}
+
+	void AddressMappingUnitPageLevel::AnnotateLayoutFdpRuh(stream_id_type stream_id,
+		const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh)
+	{
+		AddressMappingDomain* domain = domains[stream_id];
+		for (const auto& [lpa, ruh] : lpa_to_ruh) {
+			if (domain->GlobalMappingTable[lpa].PPA == NO_PPA) {
+				continue;
+			}
+			domain->GlobalMappingTable[lpa].reclaimGroupId = 0;
+			domain->GlobalMappingTable[lpa].reclaimUnitId = ruh;
+		}
+	}
+
+	void AddressMappingUnitPageLevel::AllocateKvSwSuperpagePreconditioning(const stream_id_type stream_id,
+		std::map<LPA_type, page_status_type>& lpa_list,
+		const FDPPlacementIdentifierType& placement)
+	{
+		if (lpa_list.empty()) {
+			return;
+		}
+		AddressMappingDomain* domain = domains[stream_id];
+		const unsigned int planeCount = domain->Plane_no;
+		const unsigned int channels = domain->Channel_no;
+		const unsigned int chips = domain->Chip_no;
+		const unsigned int diesPerChip = domain->Die_no;
+		const unsigned int totalDies = channels * chips * diesPerChip;
+		SwaRequestPlacement place;
+		unsigned int pageInSuperpage = 0;
+		for (const auto& lpa_entry : lpa_list) {
+			if (pageInSuperpage == 0) {
+				const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
+				const unsigned int chIndex = k % channels;
+				const unsigned int chipIndex = (k / channels) % chips;
+				const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
+				place.ChannelID = domain->Channel_ids[chIndex];
+				place.ChipID = domain->Chip_ids[chipIndex];
+				place.DieID = domain->Die_ids[dieIndex];
+			}
+			const flash_plane_ID_type plane = domain->Plane_ids[pageInSuperpage % planeCount];
+			NVM::FlashMemory::PhysicalPageAddress plane_address(
+				place.ChannelID, place.ChipID, place.DieID, plane, 0, 0);
+			std::vector<NVM::FlashMemory::PhysicalPageAddress> addresses;
+			addresses.emplace_back(plane_address);
+			block_manager->AllocatePagesAndInvalidateRemainingPreconditioning(
+				stream_id, plane_address, addresses, placement);
+			for (auto& address : addresses) {
+				const LPA_type lpa = lpa_entry.first;
+				const PPA_type ppa = addressToPpa(address);
+				flash_controller->ChangeMemoryStatusPreconditioning(&address, &lpa);
+				domains[stream_id]->GlobalMappingTable[lpa].PPA = ppa;
+				domains[stream_id]->GlobalMappingTable[lpa].reclaimGroupId = placement.reclaimGroupIdentifier;
+				domains[stream_id]->GlobalMappingTable[lpa].reclaimUnitId = placement.placementHandle;
+				domains[stream_id]->GlobalMappingTable[lpa].WrittenStateBitmap = lpa_entry.second;
+				domains[stream_id]->GlobalMappingTable[lpa].TimeStamp = 0;
+			}
+			pageInSuperpage++;
+			if (pageInSuperpage >= planeCount) {
+				pageInSuperpage = 0;
+			}
+		}
+		if (planeCount > 0 && pageInSuperpage != 0) {
+			const unsigned int padPlanes = planeCount - pageInSuperpage;
+			auto* fdp_mgr = dynamic_cast<FlashBlockManagerFDP*>(block_manager);
+			if (fdp_mgr == nullptr) {
+				PRINT_ERROR("SWA layout preconditioning requires FlashBlockManagerFDP")
+			}
+			const uint16_t ruh = placement.placementHandle;
+			for (unsigned int pi = 0; pi < padPlanes; pi++) {
+				const flash_plane_ID_type plane = domain->Plane_ids[(pageInSuperpage + pi) % planeCount];
+				NVM::FlashMemory::PhysicalPageAddress plane_address(
+					place.ChannelID, place.ChipID, place.DieID, plane, 0, 0);
+				fdp_mgr->InvalidateDataFrontierPageForSwaPadding(stream_id, ruh, plane_address);
+				device_stats_.KV_SWA_Padding_Pages++;
+			}
+		}
 	}
 
 	void AddressMappingUnitPageLevel::AllocateNewPageForGc(NVMTransactionFlashWR* transaction, bool is_translation_page)
@@ -3388,34 +3466,83 @@ namespace SSD_Components
 		device_stats_.KV_Bimodal_Small_Tier_Placements++;
 	}
 
+	void AddressMappingUnitPageLevel::clearSwaRequestState(io_request_id_type request_id)
+	{
+		swa_request_placement_.erase(request_id);
+	}
+
+	void AddressMappingUnitPageLevel::padSwaSuperpageTailIfNeeded(stream_id_type stream_id,
+		const SwaRequestPlacement& place)
+	{
+		if (!DeviceParameterSet::Enable_Bimodal_Placement) {
+			return;
+		}
+		AddressMappingDomain* domain = domains[stream_id];
+		const unsigned int planeCount = domain->Plane_no;
+		const unsigned int tail = place.pagesPlaced % planeCount;
+		if (tail == 0 || planeCount == 0) {
+			return;
+		}
+		auto* fdp_mgr = dynamic_cast<FlashBlockManagerFDP*>(block_manager);
+		if (fdp_mgr == nullptr) {
+			return;
+		}
+		const unsigned int padPlanes = planeCount - tail;
+		const uint16_t swa = static_cast<uint16_t>(DeviceParameterSet::SWA_RUH_ID);
+		for (unsigned int pi = 0; pi < padPlanes; pi++) {
+			const flash_plane_ID_type plane = domain->Plane_ids[(tail + pi) % planeCount];
+			NVM::FlashMemory::PhysicalPageAddress plane_address(
+				place.ChannelID, place.ChipID, place.DieID, plane, 0, 0);
+			fdp_mgr->InvalidateDataFrontierPageForSwaPadding(stream_id, swa, plane_address);
+			device_stats_.KV_SWA_Padding_Pages++;
+		}
+	}
+
+	void AddressMappingUnitPageLevel::OnKvUserRequestCompleted(UserRequest* request)
+	{
+		if (request == nullptr || !DeviceParameterSet::Enable_Bimodal_Placement) {
+			return;
+		}
+		if (request->type == UserRequestType::WRITE && isLargeKvWrite(request)) {
+			auto it = swa_request_placement_.find(request->ID);
+			if (it != swa_request_placement_.end()) {
+				padSwaSuperpageTailIfNeeded(request->streamId, it->second);
+				clearSwaRequestState(request->ID);
+			}
+		}
+	}
+
 	void AddressMappingUnitPageLevel::applyKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction)
 	{
 		UserRequest* ur = transaction->userIORequest;
+		if (ur == nullptr) {
+			return;
+		}
 		AddressMappingDomain* domain = domains[transaction->Stream_id];
 		const unsigned int planeCount = domain->Plane_no;
-		auto dieIt = swa_user_die_.find(ur);
-		flash_die_ID_type die;
-		if (dieIt == swa_user_die_.end()) {
-			die = domain->Die_ids[swa_user_die_.size() % domain->Die_no];
-			swa_user_die_[ur] = die;
-			swa_user_page_index_[ur] = 0;
-		} else {
-			die = dieIt->second;
+		const unsigned int channels = domain->Channel_no;
+		const unsigned int chips = domain->Chip_no;
+		const unsigned int diesPerChip = domain->Die_no;
+		const unsigned int totalDies = channels * chips * diesPerChip;
+		auto& place = swa_request_placement_[ur->ID];
+		if (place.pagesPlaced == 0) {
+			const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
+			const unsigned int chIndex = k % channels;
+			const unsigned int chipIndex = (k / channels) % chips;
+			const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
+			place.ChannelID = domain->Channel_ids[chIndex];
+			place.ChipID = domain->Chip_ids[chipIndex];
+			place.DieID = domain->Die_ids[dieIndex];
 		}
-		unsigned int& pageIdx = swa_user_page_index_[ur];
+		const unsigned int pageIdx = place.pagesPlaced;
 		const flash_plane_ID_type plane = domain->Plane_ids[pageIdx % planeCount];
-		pageIdx++;
-		/* PWDC: plane varies fastest within die. */
+		place.pagesPlaced++;
 		transaction->address.PlaneID = plane;
-		transaction->address.DieID = die;
+		transaction->address.DieID = place.DieID;
+		transaction->address.ChipID = place.ChipID;
+		transaction->address.ChannelID = place.ChannelID;
 		device_stats_.KV_Bimodal_Large_Tier_Placements++;
 		device_stats_.KV_SWA_Plane_Aligned_Writes++;
-		const unsigned int diesPerChip = domain->Die_no;
-		const unsigned int chipsPerCh = domain->Chip_no;
-		const unsigned int chipIndex = (die / diesPerChip) % chipsPerCh;
-		const unsigned int chIndex = (die / (diesPerChip * chipsPerCh)) % domain->Channel_no;
-		transaction->address.ChipID = domain->Chip_ids[chipIndex];
-		transaction->address.ChannelID = domain->Channel_ids[chIndex];
 	}
 
 	void AddressMappingUnitPageLevel::registerProactiveZeroCopyIfFullyInvalid(const NVM::FlashMemory::PhysicalPageAddress& page_address)
@@ -3447,14 +3574,13 @@ namespace SSD_Components
 		const sim_time_type trimTime = it->second;
 		deferred_trim_lpas_.erase(it);
 		bool superseded = false;
-		auto write_tr = domains[stream_id]->Write_transactions_behind_LPA_barrier.find(lpa);
-		while (write_tr != domains[stream_id]->Write_transactions_behind_LPA_barrier.end()) {
+		const auto pending_writes = domains[stream_id]->Write_transactions_behind_LPA_barrier.equal_range(lpa);
+		for (auto write_tr = pending_writes.first; write_tr != pending_writes.second; ++write_tr) {
 			NVMTransactionFlash* tr = write_tr->second;
 			if (tr->issueTime > trimTime) {
 				superseded = true;
 				break;
 			}
-			++write_tr;
 		}
 		if (superseded) {
 			device_stats_.KV_Deferred_Trim_Superseded++;

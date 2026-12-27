@@ -1,5 +1,6 @@
 CC        := g++
 LD        := g++
+LDFLAGS   ?=
 
 # Optimization level, kept in its own variable (not folded directly into
 # CXXFLAGS) so a one-off `make OPTFLAGS=-O0` changes only this and leaves
@@ -119,7 +120,7 @@ MQSim: check-build-config
 # very first clean build. $^ here is equivalent to $(OBJ) deduplicated, in
 # original order, with no other prerequisite to accidentally pull in.
 build/.linked: $(OBJ) | $(BUILD_DIR)
-	$(LD) $^ -o MQSim
+	$(LD) $^ -o MQSim $(LDFLAGS)
 	@touch $@
 
 # Public build/testing interface. Every test-* target depends on

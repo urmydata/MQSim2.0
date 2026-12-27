@@ -606,9 +606,10 @@ IOFlowBase::IOFlowBase(
 		}
 
 		sqe->Command_Identifier = request->IO_queue_info;
-		sqe->KvBatchId = request->kvBatchId;
-		sqe->KvSizeClass = static_cast<uint8_t>(request->kvSizeClass);
-		sqe->KvHintPresent = request->kvHintPresent ? 1 : 0;
+		if (request->kvBatchId != 0 || request->kvHintPresent
+			|| request->kvSizeClass != SSD_Components::KvSizeClass::OTHER) {
+			SqeSetKvMetadata(sqe, request->kvBatchId, request->kvSizeClass, request->kvHintPresent);
+		}
 		if (request->Type == Host_IO_Request_Type::READ) {
 			sqe->Opcode = NVME_READ_OPCODE;
 			sqe->Command_specific[0] = (uint32_t) request->Start_LBA;

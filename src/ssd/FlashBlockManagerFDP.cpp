@@ -1,6 +1,7 @@
 
 #include "../nvm_chip/FlashMemory/PhysicalPageAddress.h"
 #include "FlashBlockManagerFDP.h"
+#include "DeviceParameterSet.h"
 #include "Stats.h"
 
 namespace SSD_Components
@@ -171,11 +172,27 @@ namespace SSD_Components
                         for (unsigned int stream_cntr = 0; stream_cntr < totalConcurrentStreamsNo_; stream_cntr++) {
                             for (uint16_t ruh_id = 0; ruh_id < total_ruh; ruh_id++) {
                                 int id = managementId(stream_cntr, FDPPlacementIdentifierType::INVALID_VALUE, ruh_id);
-                                /* All per-RUH frontiers are lazy so Phase-1-scale geometries
-                                 * (≈21 blocks/plane) are not exhausted at device construction. */
-                                plane_manager[channelID][chipID][dieID][planeID].Data_wf[id] = nullptr;
-                                plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id] = nullptr;
-                                plane_manager[channelID][chipID][dieID][planeID].GC_wf[id] = nullptr;
+                                if (DeviceParameterSet::Enable_Lazy_FDP_Write_Frontiers) {
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id] = nullptr;
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id] = nullptr;
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id] = nullptr;
+                                } else {
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id] =
+                                        plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(false);
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->Stream_id = stream_cntr;
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->reclaimGroupId = DEFAULT_RGI_;
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->reclaimUnitId = ruh_id;
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id] =
+                                        plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(true);
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->Stream_id = stream_cntr;
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->reclaimGroupId = DEFAULT_RGI_;
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->reclaimUnitId = ruh_id;
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id] =
+                                        plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(false);
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->Stream_id = stream_cntr;
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->reclaimGroupId = DEFAULT_RGI_;
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->reclaimUnitId = ruh_id;
+                                }
                             }
                         }
 
@@ -292,6 +309,29 @@ namespace SSD_Components
      * immediately without re-examining anything -- re-running validateFDPInfo
      * on an ALREADY-resolved DEFAULT_RUH_ value with already_resolved=false
      * would incorrectly reject it as if a host had explicitly named RUH 10. */
+    void FlashBlockManagerFDP::InvalidateDataFrontierPageForSwaPadding(
+        stream_id_type streamId,
+        uint16_t ruh,
+        const NVM::FlashMemory::PhysicalPageAddress& plane_address)
+    {
+        const int id = managementId(streamId, DEFAULT_RGI_, ruh);
+        PlaneBookKeepingType* plane_record =
+            &plane_manager[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID];
+        ensureDataWriteFrontier(plane_record, id, streamId, DEFAULT_RGI_, ruh);
+        NVM::FlashMemory::PhysicalPageAddress target(plane_address);
+        target.BlockID = plane_record->Data_wf[id]->BlockID;
+        target.PageID = plane_record->Data_wf[id]->Current_page_write_index++;
+        InvalidatePageInPreconditioning(target);
+        if (plane_record->Data_wf[id]->Current_page_write_index == pagesPerBlock) {
+            plane_record->Data_wf[id] = plane_record->getAFreeBlock(false);
+            plane_record->Data_wf[id]->Stream_id = streamId;
+            plane_record->Data_wf[id]->reclaimGroupId = DEFAULT_RGI_;
+            plane_record->Data_wf[id]->reclaimUnitId = ruh;
+            gc_and_wl_unit->CheckGcRequired(plane_record->getFreeBlockPoolSize(), plane_address);
+        }
+        plane_record->checkBookkeepingCorrectness(target);
+    }
+
     void FlashBlockManagerFDP::ResolveForegroundPlacementIdentifier(NVMTransactionFlashWR* transaction)
     {
         if (transaction->fdpPlacementValidated) {

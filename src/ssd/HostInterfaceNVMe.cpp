@@ -9,6 +9,7 @@
 #include "NVMTransactionFlashRD.h"
 #include "NVMTransactionFlashWR.h"
 #include "ZoneManager.h"
+#include "DeviceParameterSet.h"
 
 namespace SSD_Components
 {
@@ -114,6 +115,10 @@ inline void InputStreamManagerNVMe::CompletionQueueHeadPointerUpdate(stream_id_t
 		UserRequest *request = stream->Completed_user_requests.front();
 		stream->Completed_user_requests.pop_front();
 		informHostRequestCompleted(stream_id, request);
+		if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement)
+			&& host_interface->GetDataCacheManager() != nullptr) {
+			host_interface->GetDataCacheManager()->NotifyKvUserRequestCompleted(request);
+		}
 		if (host_interface->ShouldDeleteUserRequestAfterCompletion(request)) {
 			DELETE_REQUEST_NVME(request);
 		}
@@ -199,7 +204,8 @@ void InputStreamManagerNVMe::CompleteRequestToHost(UserRequest *request)
 	}
 
 	informHostRequestCompleted(stream_id, request); //Completion queue is not full, so the device can DMA the completion queue entry to the host
-	if (host_interface->GetDataCacheManager() != nullptr) {
+	if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement)
+		&& host_interface->GetDataCacheManager() != nullptr) {
 		host_interface->GetDataCacheManager()->NotifyKvUserRequestCompleted(request);
 	}
 	if (host_interface->ShouldDeleteUserRequestAfterCompletion(request)) {
@@ -605,8 +611,11 @@ void RequestFetchUnitNVMe::ProcessPcieReadMessage(uint64_t address, void *payloa
 		new_request->priorityClass = mgr->GetPriorityClass(new_request->streamId);
 		new_request->statInitiationTime = Simulator->Time();
 		SubmissionQueueEntry *sqe = (SubmissionQueueEntry *)payload;
-		new_request->kvBatchId = sqe->KvBatchId;
-		new_request->kvSizeClass = static_cast<KvSizeClass>(sqe->KvSizeClass);
+		{
+			bool kvHint = false;
+			SqeGetKvMetadata(sqe, new_request->kvBatchId, new_request->kvSizeClass, kvHint);
+			(void)kvHint;
+		}
 		new_request->backendTargetSsdId = sqe->Command_specific[3];
 		switch (sqe->Opcode)
 		{
@@ -642,7 +651,7 @@ void RequestFetchUnitNVMe::ProcessPcieReadMessage(uint64_t address, void *payloa
 			new_request->Start_LBA = ((LHA_type)sqe->Command_specific[1]) << 32 | (LHA_type)sqe->Command_specific[0]; //Command Dword 10 and Command Dword 11
 			new_request->sizeInSectors = sqe->Command_specific[2] & (LHA_type)(0x0000ffff);
 			new_request->sizeInByte = new_request->sizeInSectors * SECTOR_SIZE_IN_BYTE;
-			if (sqe->KvHintPresent) {
+			if (SqeKvHintPresent(sqe)) {
 				new_request->fdpPlacementIdentifier.reclaimGroupIdentifier = 0;
 				new_request->fdpPlacementIdentifier.placementHandle = static_cast<uint16_t>(sqe->Command_specific[5]);
 			} else {

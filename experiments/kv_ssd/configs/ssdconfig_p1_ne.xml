@@ -59,6 +59,7 @@
 			<Enable_Deferred_TRIM>{{ENABLE_DEFERRED_TRIM}}</Enable_Deferred_TRIM>
 			<Enable_Proactive_ZeroCopy_Erase>{{ENABLE_PROACTIVE_ZEROCOPY_ERASE}}</Enable_Proactive_ZeroCopy_Erase>
 			<Enable_Batch_Straggler_TSU>{{ENABLE_BATCH_STRAGGLER_TSU}}</Enable_Batch_Straggler_TSU>
+			<Enable_Lazy_FDP_Write_Frontiers>true</Enable_Lazy_FDP_Write_Frontiers>
 			<Straggler_Completion_Ratio>0.85</Straggler_Completion_Ratio>
 			<Straggler_Remaining_Pages>2</Straggler_Remaining_Pages>
 			<Straggler_Max_Suspend_Count>2</Straggler_Max_Suspend_Count>
@@ -88,7 +89,7 @@
 				<Suspend_Program_Time>100000</Suspend_Program_Time>
 				<Die_No_Per_Chip>2</Die_No_Per_Chip>
 				<Plane_No_Per_Die>4</Plane_No_Per_Die>
-				<Block_No_Per_Plane>18</Block_No_Per_Plane>
+				<Block_No_Per_Plane>50</Block_No_Per_Plane>
 				<Page_No_Per_Block>512</Page_No_Per_Block>
 				<Page_Capacity>16384</Page_Capacity>
 				<Page_Metadat_Capacity>448</Page_Metadat_Capacity>

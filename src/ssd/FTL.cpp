@@ -1436,8 +1436,17 @@ namespace SSD_Components
 			xmlwriter.WriteAttributeStringInline(attr, val);
 		}
 
-		auto kv_attr = [&](const char* name, unsigned long v) {
+		const bool emit_kv_stats = DeviceParameterSet::Enable_Bimodal_Placement
+			|| DeviceParameterSet::Enable_Batch_Straggler_TSU
+			|| DeviceParameterSet::Enable_Persistent_FDP
+			|| DeviceParameterSet::Enable_Deferred_TRIM
+			|| DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase;
+		auto kv_attr = [&](const char* name, unsigned long v) -> bool {
+			if (!emit_kv_stats) {
+				return false;
+			}
 			xmlwriter.WriteAttributeStringInline(name, std::to_string(v));
+			return true;
 		};
 		kv_attr("KV_SWA_Padding_Pages", device_stats_.KV_SWA_Padding_Pages);
 		kv_attr("KV_SWA_Plane_Aligned_Writes", device_stats_.KV_SWA_Plane_Aligned_Writes);
@@ -1451,9 +1460,11 @@ namespace SSD_Components
 		kv_attr("KV_Straggler_Suspend_Issued", device_stats_.KV_Straggler_Suspend_Issued);
 		kv_attr("KV_Straggler_Suspend_Capped", device_stats_.KV_Straggler_Suspend_Capped);
 		kv_attr("KV_Straggler_Starvation_Cap_Hits", device_stats_.KV_Straggler_Starvation_Cap_Hits);
-		for (uint16_t h = 0; h < FDPPlacementIdentifierType::HANDLE_COUNT; ++h) {
-			const std::string gc_name = "KV_GC_Page_Copies_RUH_" + std::to_string(h);
-			kv_attr(gc_name.c_str(), device_stats_.GC_page_copies_per_ruh[h]);
+		if (emit_kv_stats) {
+			for (uint16_t h = 0; h < FDPPlacementIdentifierType::HANDLE_COUNT; ++h) {
+				const std::string gc_name = "KV_GC_Page_Copies_RUH_" + std::to_string(h);
+				kv_attr(gc_name.c_str(), device_stats_.GC_page_copies_per_ruh[h]);
+			}
 		}
 
 		/* A5.6 P6-8.  Requested/background/staged occupancy and the actual

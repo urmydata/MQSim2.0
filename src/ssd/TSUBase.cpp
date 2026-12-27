@@ -107,6 +107,16 @@ namespace SSD_Components
 	void TSUBase::handleChipIdleSignal(void* context, NVM::FlashMemory::FlashChip* chip)
 	{
 		TSUBase* self = static_cast<TSUBase*>(context);
+		if (self->batch_straggler_enabled_) {
+			for (auto it = self->active_command_suspend_count_.begin();
+				it != self->active_command_suspend_count_.end(); ) {
+				if (it->first.ChannelID == chip->ChannelID && it->first.ChipID == chip->ChipID) {
+					it = self->active_command_suspend_count_.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
 		if (self->_NVMController->GetChannelStatus(chip->ChannelID) == BusChannelStatus::IDLE) {
 			self->processChipRequests(chip);
 		}
@@ -426,6 +436,9 @@ namespace SSD_Components
 		if (!oneShotDieAvailable(chip, key.DieID)) {
 			return false;
 		}
+		if (_NVMController->GetChannelStatus(chip->ChannelID) != BusChannelStatus::IDLE) {
+			return false;
+		}
 
 		// Move out and pop before sending.  SendCommandToChip runs the whole
 		// command-issue path and broadcasts signals from it, which can re-enter
@@ -710,6 +723,10 @@ namespace SSD_Components
 					holdPreparedOneShotBundle(cdk, dispatch_slots);
 					return true;
 				}
+				if (_NVMController->GetChannelStatus(chip->ChannelID) != BusChannelStatus::IDLE) {
+					holdPreparedOneShotBundle(cdk, dispatch_slots);
+					return true;
+				}
 
 				_NVMController->SendCommandToChip(dispatch_slots);
 				return true;
@@ -773,6 +790,9 @@ namespace SSD_Components
 		if (b == nullptr || b->arrivedReadPages == 0) {
 			return false;
 		}
+		if (b->completedReadPages > b->arrivedReadPages) {
+			return false;
+		}
 		const unsigned int remaining = b->arrivedReadPages - b->completedReadPages;
 		const double ratio = static_cast<double>(b->completedReadPages) / static_cast<double>(b->arrivedReadPages);
 		return ratio >= straggler_completion_ratio_ || remaining <= straggler_remaining_pages_;
@@ -788,7 +808,14 @@ namespace SSD_Components
 			return;
 		}
 		std::vector<flash_page_ID_type>& order = orderIt->second;
-		bool promoted_group = false;
+		if (batch_straggler_enabled_
+			&& straggler_consecutive_promotions_[die] >= straggler_max_consecutive_promotions_) {
+			if (kv_device_stats_ != nullptr) {
+				kv_device_stats_->KV_Straggler_Starvation_Cap_Hits++;
+			}
+			return;
+		}
+		const std::vector<flash_page_ID_type> before = order;
 		std::stable_partition(order.begin(), order.end(), [&](flash_page_ID_type pageId) {
 			auto pageIt = dieIt->second.find(pageId);
 			if (pageIt == dieIt->second.end() || pageIt->second.empty()) {
@@ -796,13 +823,16 @@ namespace SSD_Components
 			}
 			for (NVMTransactionFlash* tr : pageIt->second) {
 				if (IsStragglerRead(tr)) {
-					promoted_group = true;
 					return true;
 				}
 			}
 			return false;
 		});
-		if (promoted_group && kv_device_stats_ != nullptr) {
+		if (order == before) {
+			return;
+		}
+		straggler_consecutive_promotions_[die]++;
+		if (kv_device_stats_ != nullptr) {
 			kv_device_stats_->KV_Straggler_Page_Promotions++;
 		}
 	}

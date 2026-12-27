@@ -1169,7 +1169,7 @@ namespace SSD_Components
 				|| pbke->Ongoing_erase_operations.count(addr.BlockID) > 0
 				|| block->Ongoing_user_read_count != 0
 				|| block->Holds_mapping_data) {
-				it = proactive_zero_copy_candidates_.erase(it);
+				++it;
 				continue;
 			}
 			if (pbke->Ongoing_erase_operations.size() >= max_ongoing_gc_reqs_per_plane) {
@@ -1183,6 +1183,7 @@ namespace SSD_Components
 			device_stats_.KV_Proactive_ZeroCopy_Erases++;
 			tsu->PrepareForTransactionSubmit();
 			NVMTransactionFlashER* erase_tr = new NVMTransactionFlashER(Transaction_Source_Type::GC_WL, block->Stream_id, addr);
+			block->Erase_transaction = erase_tr;
 			tsu->SubmitTransaction(erase_tr);
 			tsu->Schedule();
 			return;

@@ -226,6 +226,11 @@ namespace SSD_Components
 		bool SupportsPreconditioning() const override { return true; }
 		PPA_type VerifyPreconditionedState(stream_id_type stream_id, LPA_type expected_mapped_pages) override;
 		void AllocateAddressPreconditioning(const stream_id_type stream_id, std::map<LPA_type, page_status_type>& lpa_list, std::vector<double>& steady_state_distribution, const FDPPlacementIdentifierType& placement, int preconditioning_seed) override;
+		void AllocateKvSwSuperpagePreconditioning(const stream_id_type stream_id,
+			std::map<LPA_type, page_status_type>& lpa_list,
+			const FDPPlacementIdentifierType& placement);
+		void AnnotateLayoutFdpRuh(stream_id_type stream_id,
+			const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh);
 		int LoadCMTPreconditioning(stream_id_type stream_id, LPA_type lpa) override;
 
         unsigned int GetCmtUsage(stream_id_type stream_id) override;
@@ -308,14 +313,23 @@ namespace SSD_Components
 		bool isLpaLockedForGc(stream_id_type stream_id, LPA_type lpa) override;
 		bool isMvpnLockedForGc(stream_id_type stream_id, MVPN_type mvpn) override;
 		bool fdpEnabled_;
-		std::unordered_map<UserRequest*, flash_die_ID_type> swa_user_die_;
-		std::unordered_map<UserRequest*, unsigned int> swa_user_page_index_;
+		unsigned int swa_global_die_rr_ = 0;
+		struct SwaRequestPlacement {
+			flash_channel_ID_type ChannelID{};
+			flash_chip_ID_type ChipID{};
+			flash_die_ID_type DieID{};
+			unsigned int pagesPlaced = 0;
+		};
+		std::unordered_map<io_request_id_type, SwaRequestPlacement> swa_request_placement_;
+		void clearSwaRequestState(io_request_id_type request_id);
+		void padSwaSuperpageTailIfNeeded(stream_id_type stream_id, const SwaRequestPlacement& place);
 		std::map<std::pair<stream_id_type, LPA_type>, sim_time_type> deferred_trim_lpas_;
 		void registerProactiveZeroCopyIfFullyInvalid(const NVM::FlashMemory::PhysicalPageAddress& page_address);
 		void tryApplyDeferredTrim(stream_id_type stream_id, LPA_type lpa);
 		bool isLargeKvWrite(const UserRequest* ur) const;
 		void applyKvSmallTierChipSelection(NVMTransactionFlashWR* transaction, const NVM::FlashMemory::PhysicalPageAddress& staticAddress);
 		void applyKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction);
+		void OnKvUserRequestCompleted(UserRequest* request) override;
 	};
 
 }

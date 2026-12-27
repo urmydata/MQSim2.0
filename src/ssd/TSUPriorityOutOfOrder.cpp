@@ -517,7 +517,7 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
         if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
         	return false;
         }
-        if (batch_straggler_enabled_) {
+        if (batch_straggler_enabled_ && IsStragglerRead(*sourceQueue1->begin())) {
             ChipDieKey key{chip->ChannelID, chip->ChipID, (*sourceQueue1->begin())->address.DieID};
             if (active_command_suspend_count_[key] >= straggler_max_suspend_count_) {
                 if (kv_device_stats_ != nullptr) {
@@ -547,7 +547,7 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
         if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
         	return false;
         }
-        if (batch_straggler_enabled_) {
+        if (batch_straggler_enabled_ && IsStragglerRead(*sourceQueue1->begin())) {
             ChipDieKey key{chip->ChannelID, chip->ChipID, (*sourceQueue1->begin())->address.DieID};
             if (active_command_suspend_count_[key] >= straggler_max_suspend_count_) {
                 if (kv_device_stats_ != nullptr) {

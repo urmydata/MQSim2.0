@@ -11,6 +11,7 @@ from typing import Iterator, Literal
 
 SECTOR_BYTES = 512
 PAGE_SECTORS = 32
+CSA_SWA_LBA_GAP_SECTORS = PAGE_SECTORS  # disjoint layout LPAs (audit M8)
 D_HOT_SUBBLOCKS = 16
 
 Model = Literal["v4_flash"]
@@ -90,15 +91,35 @@ class CacheEntry:
     prefix_depth: int = 0
 
 
+def _align_up_sectors(lba: int) -> int:
+    return ((lba + PAGE_SECTORS - 1) // PAGE_SECTORS) * PAGE_SECTORS
+
+
+def kv_lba_regions(csa_cap_sectors: int, swa_cap_sectors: int) -> tuple[int, int, int]:
+    """Return (csa_region_limit_exclusive, swa_region_start, total_cap_exclusive)."""
+    csa_limit = _align_up_sectors(csa_cap_sectors)
+    swa_start = _align_up_sectors(csa_limit + CSA_SWA_LBA_GAP_SECTORS)
+    total_cap = swa_start + _align_up_sectors(swa_cap_sectors)
+    return csa_limit, swa_start, total_cap
+
+
 @dataclass
 class BumpAllocator:
-    """Per size-class bump allocator with 32-sector alignment."""
-    next_lba: dict[str, int] = field(default_factory=lambda: {"CSA": 0, "SWA": 0})
-    free: dict[str, list[tuple[int, int]]] = field(
-        default_factory=lambda: {"CSA": [], "SWA": []}
-    )
+    """Per size-class bump allocator with disjoint CSA/SWA LBA spans."""
+    next_lba: dict[str, int]
+    free: dict[str, list[tuple[int, int]]]
+    cap_sectors: dict[str, int]
 
-    def allocate(self, size_class: str, sectors: int, cap_sectors: int) -> int:
+    @classmethod
+    def for_kv_regions(cls, csa_region_limit: int, swa_region_start: int, total_cap_sectors: int) -> BumpAllocator:
+        return cls(
+            next_lba={"CSA": 0, "SWA": swa_region_start},
+            free={"CSA": [], "SWA": []},
+            cap_sectors={"CSA": csa_region_limit, "SWA": total_cap_sectors},
+        )
+
+    def allocate(self, size_class: str, sectors: int) -> int:
+        cap = self.cap_sectors[size_class]
         free_list = self.free[size_class]
         for i, (lba, sz) in enumerate(free_list):
             if sz >= sectors:
@@ -107,10 +128,10 @@ class BumpAllocator:
                     free_list.append((lba + sectors, sz - sectors))
                 return lba
         lba = self.next_lba[size_class]
-        aligned = ((lba + PAGE_SECTORS - 1) // PAGE_SECTORS) * PAGE_SECTORS
-        if aligned + sectors > cap_sectors:
+        aligned = _align_up_sectors(lba)
+        if aligned + sectors > cap:
             raise RuntimeError(
-                f"LBA space exhausted for {size_class}: need {sectors} at {aligned}, cap {cap_sectors}"
+                f"LBA space exhausted for {size_class}: need {sectors} at {aligned}, cap {cap}"
             )
         self.next_lba[size_class] = aligned + sectors
         return aligned
@@ -208,14 +229,33 @@ def convert_trace(
         return geo.csa_sectors * SECTOR_BYTES
 
     working_set_bytes = sum(object_bytes(k) for k in keys_on_shard)
+    csa_bytes = sum(object_bytes(k) for k in keys_on_shard if k[0] == "c")
+    swa_bytes = sum(object_bytes(k) for k in keys_on_shard if k[0] == "s")
+    n_csa = sum(1 for k in keys_on_shard if k[0] == "c")
+    n_swa = sum(1 for k in keys_on_shard if k[0] == "s")
+    csa_sectors_need = (csa_bytes + SECTOR_BYTES - 1) // SECTOR_BYTES
+    swa_sectors_need = (swa_bytes + SECTOR_BYTES - 1) // SECTOR_BYTES
     cap_bytes = working_set_bytes
-    cap_sectors = (cap_bytes + SECTOR_BYTES - 1) // SECTOR_BYTES
     watermark_bytes = int(watermark_frac * cap_bytes)
+    total_lba_sectors = (watermark_bytes + SECTOR_BYTES - 1) // SECTOR_BYTES
+    align_slack = (n_csa + n_swa) * PAGE_SECTORS + CSA_SWA_LBA_GAP_SECTORS
+    csa_sectors_budget = _align_up_sectors(csa_sectors_need + n_csa * PAGE_SECTORS)
+    csa_region_limit, swa_region_start, _ = kv_lba_regions(csa_sectors_budget, 0)
+    swa_sectors_budget = (
+        _align_up_sectors(swa_sectors_need)
+        + n_swa * PAGE_SECTORS
+        + total_lba_sectors
+        + align_slack
+    )
+    csa_region_limit, swa_region_start, total_cap_sectors = kv_lba_regions(
+        csa_sectors_budget, swa_sectors_budget
+    )
+    cap_sectors = total_cap_sectors
 
     table: dict[tuple[str, tuple[int, int]], CacheEntry] = {}
     lru: OrderedDict[tuple[str, tuple[int, int]], None] = OrderedDict()
     evicted_keys: set[tuple[str, tuple[int, int]]] = set()
-    alloc = BumpAllocator()
+    alloc = BumpAllocator.for_kv_regions(csa_region_limit, swa_region_start, total_cap_sectors)
     resident_bytes = 0
 
     trace_lines: list[str] = []
@@ -328,7 +368,7 @@ def convert_trace(
 
             was_ev = key in evicted_keys
             ruh = classify_ruh(key, prefix_depth, was_ev)
-            lba = alloc.allocate(size_class, sectors, cap_sectors)
+            lba = alloc.allocate(size_class, sectors)
             ent = CacheEntry(
                 lba=lba,
                 sectors=sectors,
@@ -384,7 +424,13 @@ def convert_trace(
         lpa_start = lba_start // sectors_per_page
         lpa_end = lba_end // sectors_per_page
         layout_rows.append(f"{lpa_start} {lpa_end} {size_class} {ruh}")
-    preconditioning_path.write_text("\n".join(layout_rows) + ("\n" if layout_rows else ""))
+    header = (
+        f"# CSA LBA [0,{csa_region_limit}) gap={CSA_SWA_LBA_GAP_SECTORS} "
+        f"SWA base LBA {swa_region_start}\n"
+    )
+    preconditioning_path.write_text(
+        header + "\n".join(layout_rows) + ("\n" if layout_rows else "")
+    )
 
     stats.working_set_sectors = cap_sectors
     return ConvertResult(

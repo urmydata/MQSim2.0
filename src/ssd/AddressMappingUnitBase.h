@@ -16,6 +16,7 @@ namespace SSD_Components
 {
 	class FTL;
 	class FlashBlockManagerBase;
+	class UserRequest;
 
 	typedef uint32_t MVPN_type;
 	typedef uint32_t MPPN_type;
@@ -144,6 +145,7 @@ namespace SSD_Components
 		 * run if it is not self-consistent.  Returns the number of valid physical
 		 * user-data pages found, so the caller can report it.  Implementations that
 		 * do not precondition return 0 without checking anything. */
+		virtual void OnKvUserRequestCompleted(UserRequest* request) { (void)request; }
 		virtual PPA_type VerifyPreconditionedState(stream_id_type stream_id, LPA_type expected_mapped_pages) = 0;
 		virtual int LoadCMTPreconditioning(stream_id_type stream_id, LPA_type lpa) = 0;//Used for warming up the cached mapping table during preconditioning
 		virtual void StoreMappingTableOnFlashAtStart() = 0; //It should only be invoked at the begenning of the simulation to store mapping table entries on the flash space
