@@ -218,7 +218,7 @@ Completed batches **N=1851**, batch **p99 ≈ 8137 ms**. Representative slow bat
 | **H2** `getNext*ServiceQueue` requires ready txns | all | Avoids head-of-line `StagingTransferPending` blocking mapping/GC. |
 | **H3** `deque` deferred retry, multi-pass, suppress broadcast while deferred | all | Fair chunked SWA admission. |
 | Die loop in `issueCommandToChip` + per-die `suspendRequired` | all | Correct multi-die issue/suspend. |
-| `serviceWriteTransaction` chip-`WRITING` die-interleave | **I1+** (`Enable_Bimodal_Placement`) | Stock B0 never exercised; unconditional path regressed B0 @ ~20 serviced. |
+| `serviceWriteTransaction` chip-`WRITING` die-interleave | **reverted** | Regressed `ne_I1` to **47** serviced (H1 quiescence); without it **`ne_I1` → 23679** on same tip. Per-die `issueCommandToChip` gating kept. |
 | Remove `CheckGcRequired` on KV layout frontier rollover | all | No GC during preconditioning. |
 | Staging: retry deferred before broadcast; `RetryPendingTransactions` on fetch broadcast; 1/8 large-write quota | all | Liveness, not Idea-1 placement. |
 | `kvPagesTotal` required for SWA (no `transactionList` fallback) | I1 path | Die release when `pagesPlaced >= pagesTotal`. |
