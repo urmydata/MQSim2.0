@@ -206,6 +206,25 @@ The **Read_BW > 100 MB/s** guard cannot pass at this `time_scale` without violat
 
 Completed batches **N=1851**, batch **p99 ≈ 8137 ms**. Representative slow batch **#189** (~16.1 s): host queue p99 **1 µs** vs device_response p99 **≈ batch latency** → tail is **device-side** (flash program/erase, GC, suspend), not NVMe admission backlog. MQSim serviced **157690/157690** requests on this run.
 
+## Static audit fixes (`da19863`, independent review @ `016ff3a`)
+
+**Quiescence discriminator:** `PrintQuiescenceDiagnostics` prints all five `FTL::HasOutstandingPhysicalWork()` subterms and labels **H1** when `PHY->HasOutstandingPhysicalCommands()`, **H2** when PHY idle and `TSU->HasOutstandingTransactions()`.
+
+**Evidence on pre-fix `ne_I1` quiescence (stdout):** `HasOutstandingPhysicalWork=YES` with **H1** classifier — PHY stuck while event queue empty (not TSU-only).
+
+| Fix | Scope | Notes |
+|---|---|---|
+| **H1** `finishCommandExecution` matches `CurrentCMD` only (never `SuspendedCMD`) | all | Removes stale suspend-finish clearing an interrupting READ’s die. |
+| **H2** `getNext*ServiceQueue` requires ready txns | all | Avoids head-of-line `StagingTransferPending` blocking mapping/GC. |
+| **H3** `deque` deferred retry, multi-pass, suppress broadcast while deferred | all | Fair chunked SWA admission. |
+| Die loop in `issueCommandToChip` + per-die `suspendRequired` | all | Correct multi-die issue/suspend. |
+| `serviceWriteTransaction` chip-`WRITING` die-interleave | **I1+** (`Enable_Bimodal_Placement`) | Stock B0 never exercised; unconditional path regressed B0 @ ~20 serviced. |
+| Remove `CheckGcRequired` on KV layout frontier rollover | all | No GC during preconditioning. |
+| Staging: retry deferred before broadcast; `RetryPendingTransactions` on fetch broadcast; 1/8 large-write quota | all | Liveness, not Idea-1 placement. |
+| `kvPagesTotal` required for SWA (no `transactionList` fallback) | I1 path | Die release when `pagesPlaced >= pagesTotal`. |
+
+**Pending (audit):** uniform `seed_mapped_overwrite_garbage` for every ablation — enabling on B0 caused early quiescence (~20 serviced) before trace completion; left I1-gated until `OverwriteUserPagePreconditioning` ordering is fixed.
+
 ## Circular-wait graph at quiescence (`ne_I1`, full trace, post staging/TSU fixes)
 
 Artifact: `experiments/kv_ssd/generated/quiescence_wait_graph.txt` (written on quiescent-lost flows when bimodal is on).
