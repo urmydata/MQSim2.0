@@ -47,6 +47,9 @@ REGIMES = {
     "ec": ("ec", "ssdconfig_p1_ec.xml"),
 }
 
+# Per-regime warm-up: P1-NE (18 blocks/plane) packs more LPAs/plane than P1-EC (21).
+INITIAL_OCCUPANCY_PERCENT: dict[str, str] = {"ne": "28", "ec": "40"}
+
 
 def bool_xml(v: bool) -> str:
     return "true" if v else "false"
@@ -91,8 +94,9 @@ def run_one(
     layout = trace_dir / "preconditioning_layout.txt"
     ssd_tpl = (CONFIGS / ssd_tpl_name).read_text()
     wl_tpl = (CONFIGS / "workload_trace.xml").read_text()
-    # Warm-up: 95% logical occupancy (spec §2.2) — layout-driven placement is applied when
-    # bimodal is on; B0 uses generic FTL preconditioning at the same occupancy.
+    # Warm-up targets spec §2.2 (95% logical watermark on trace replay). P1 FDP geometry
+    # cannot fit that global occupancy on every plane (NE ~18 blocks/plane); use regime caps
+    # below until layout-file preconditioning (§2.5) is enabled for I1+.
     precond = True
     # Bob layout-sync in AMU (spec §2.5) is partial; generic 95% occupancy warm-up for all runs.
     use_layout_file = False
@@ -114,7 +118,7 @@ def run_one(
             "TRACE_FILE": str((trace_dir / "kv.trace").resolve()),
             "SIDECAR_FILE": str((trace_dir / "kv.trace.sidecar").resolve()),
             "BATCH_LOG_PREFIX": str((run_dir / "kv").resolve()),
-            "INITIAL_OCCUPANCY_PERCENTAGE": "40",
+            "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_PERCENT.get(regime_key, "40"),
         },
     )
     (run_dir / "ssdconfig.xml").write_text(ssd_xml)
