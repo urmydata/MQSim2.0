@@ -21,6 +21,26 @@ namespace SSD_Components
 
 	enum class CMTEntryStatus {FREE, WAITING, VALID};
 
+	struct SwaDieReservationKey
+	{
+		flash_channel_ID_type ChannelID{};
+		flash_chip_ID_type ChipID{};
+		flash_die_ID_type DieID{};
+		bool operator==(const SwaDieReservationKey& other) const
+		{
+			return ChannelID == other.ChannelID && ChipID == other.ChipID && DieID == other.DieID;
+		}
+	};
+	struct SwaDieReservationKeyHash
+	{
+		std::size_t operator()(const SwaDieReservationKey& key) const
+		{
+			return (static_cast<std::size_t>(key.ChannelID) << 20)
+				^ (static_cast<std::size_t>(key.ChipID) << 10)
+				^ static_cast<std::size_t>(key.DieID);
+		}
+	};
+
 	/* N-62.  What `requestMappingEntry` was able to do for the caller.  It used to
 	 * be a bool, which could not distinguish "your mapping fetch is in flight" from
 	 * "there is no CMT slot to start a fetch with" -- two different dependencies,
@@ -229,9 +249,10 @@ namespace SSD_Components
 		void AllocateKvSwSuperpagePreconditioning(const stream_id_type stream_id,
 			std::map<LPA_type, page_status_type>& lpa_list,
 			const FDPPlacementIdentifierType& placement);
+		void AllocateKvCsaPagesPreconditioning(const stream_id_type stream_id,
+			std::map<LPA_type, page_status_type>& lpa_list,
+			const FDPPlacementIdentifierType& placement);
 		void AnnotateLayoutFdpRuh(stream_id_type stream_id,
-			const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh);
-		void StampLayoutPhysicalRuhFromGmt(stream_id_type stream_id,
 			const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh);
 		int LoadCMTPreconditioning(stream_id_type stream_id, LPA_type lpa) override;
 
@@ -322,16 +343,23 @@ namespace SSD_Components
 			flash_die_ID_type DieID{};
 			unsigned int pagesPlaced = 0;
 			unsigned int pagesTotal = 0;
+			SwaDieReservationKey dieKey{};
+			bool dieReserved = false;
 		};
 		std::unordered_map<io_request_id_type, SwaRequestPlacement> swa_request_placement_;
+		std::unordered_map<SwaDieReservationKey, io_request_id_type, SwaDieReservationKeyHash> swa_die_reserved_;
 		void clearSwaRequestState(io_request_id_type request_id);
 		void padSwaSuperpageTailIfNeeded(stream_id_type stream_id, const SwaRequestPlacement& place);
 		std::map<std::pair<stream_id_type, LPA_type>, sim_time_type> deferred_trim_lpas_;
 		void registerProactiveZeroCopyIfFullyInvalid(const NVM::FlashMemory::PhysicalPageAddress& page_address);
 		void tryApplyDeferredTrim(stream_id_type stream_id, LPA_type lpa);
 		bool isLargeKvWrite(const UserRequest* ur) const;
+		bool isLargeKvWrite(const NVMTransaction* transaction) const;
+		bool isLargeKvSizeClass(KvSizeClass size_class, unsigned int size_in_byte) const;
 		void applyKvSmallTierChipSelection(NVMTransactionFlashWR* transaction, const NVM::FlashMemory::PhysicalPageAddress& staticAddress);
-		void applyKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction);
+		void planKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction);
+		void commitKvLargeTierPagePlaced(NVMTransactionFlashWR* transaction);
+		void releaseSwaDieReservation(const SwaRequestPlacement& place, io_request_id_type request_id);
 		void OnKvUserRequestCompleted(UserRequest* request) override;
 	};
 

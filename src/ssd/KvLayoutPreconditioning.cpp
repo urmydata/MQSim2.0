@@ -48,6 +48,7 @@ namespace SSD_Components
 	bool ApplyKvLayoutPreconditioning(
 		const std::string& layout_path,
 		stream_id_type stream_id,
+		LPA_type target_logical_pages,
 		unsigned int page_no_per_block,
 		double over_provisioning_ratio,
 		AddressMappingUnitBase* address_mapping_unit,
@@ -120,7 +121,11 @@ namespace SSD_Components
 		}
 
 		const LPA_type capacity = address_mapping_unit->GetAvailableLogicalPageNo(stream_id);
-		const double occupancy = static_cast<double>(lpa_union_out.size())
+		if (target_logical_pages > capacity) {
+			PRINT_ERROR("KV layout target pages " << target_logical_pages
+				<< " exceeds logical capacity " << capacity)
+		}
+		const double occupancy = static_cast<double>(target_logical_pages)
 			/ static_cast<double>(capacity > 0 ? capacity : 1);
 		const double rho = occupancy * (1.0 - over_provisioning_ratio);
 		std::vector<double> steadystate;
@@ -132,33 +137,20 @@ namespace SSD_Components
 		}
 
 		const uint16_t swa_ruh = static_cast<uint16_t>(DeviceParameterSet::SWA_RUH_ID);
-		std::map<LPA_type, page_status_type> all_csa_lpas;
-		std::unordered_map<LPA_type, uint16_t> csa_lpa_to_ruh;
-		for (const auto& [ruh, lpa_set] : csa_by_ruh) {
-			for (const auto& [lpa, status] : lpa_set) {
-				all_csa_lpas[lpa] = status;
-				csa_lpa_to_ruh[lpa] = ruh;
-			}
-		}
 		if (!DeviceParameterSet::Enable_Bimodal_Placement || swa_rows.empty()) {
 			for (SwaRow& row : swa_rows) {
 				for (const auto& [lpa, status] : row.lpas) {
-					all_csa_lpas[lpa] = status;
-					csa_lpa_to_ruh[lpa] = swa_ruh;
+					csa_by_ruh[swa_ruh][lpa] = status;
 				}
 			}
 		}
-		if (!all_csa_lpas.empty()) {
-			std::map<LPA_type, page_status_type> lpa_list(all_csa_lpas);
-			const FDPPlacementIdentifierType shared_placement(0, 0);
-			address_mapping_unit->AllocateAddressPreconditioning(
-				stream_id,
-				lpa_list,
-				steadystate,
-				shared_placement,
-				preconditioning_seed++);
-			page_level->AnnotateLayoutFdpRuh(stream_id, csa_lpa_to_ruh);
-			page_level->StampLayoutPhysicalRuhFromGmt(stream_id, csa_lpa_to_ruh);
+		for (const auto& [ruh, lpa_set] : csa_by_ruh) {
+			if (lpa_set.empty()) {
+				continue;
+			}
+			std::map<LPA_type, page_status_type> lpa_list(lpa_set);
+			const FDPPlacementIdentifierType ruh_placement(0, ruh);
+			page_level->AllocateKvCsaPagesPreconditioning(stream_id, lpa_list, ruh_placement);
 		}
 
 		if (DeviceParameterSet::Enable_Bimodal_Placement && !swa_rows.empty()) {
@@ -175,7 +167,8 @@ namespace SSD_Components
 			/ static_cast<double>(capacity > 0 ? capacity : 1);
 		PRINT_MESSAGE("KV layout preconditioning stream " << stream_id << ": "
 			<< lpa_union_out.size() << " layout LPAs from " << layout_path
-			<< ", mapped " << mapped_pages_out << " (" << (mapped_frac * 100.0) << "% of logical capacity)")
+			<< ", target " << target_logical_pages << " LPAs, mapped " << mapped_pages_out
+			<< " (" << (mapped_frac * 100.0) << "% of logical capacity)")
 
 		(void)gc_and_wl_unit;
 		(void)occupancy;

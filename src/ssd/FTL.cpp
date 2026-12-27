@@ -378,7 +378,11 @@ namespace SSD_Components
 
 	void FTL::PerformPrecondition(std::vector<Utils::WorkloadStatistics*> workload_stats)
 	{
-		Address_Mapping_Unit->StoreMappingTableOnFlashAtStart();
+		const bool defer_mapping_table_store_on_flash =
+			!DeviceParameterSet::Preconditioning_Layout_File.empty();
+		if (!defer_mapping_table_store_on_flash) {
+			Address_Mapping_Unit->StoreMappingTableOnFlashAtStart();
+		}
 
 		double overall_rate = 0;
 		for (auto const &stat : workload_stats)
@@ -459,6 +463,7 @@ namespace SSD_Components
 				if (ApplyKvLayoutPreconditioning(
 						DeviceParameterSet::Preconditioning_Layout_File,
 						stat->Stream_id,
+						no_of_logical_pages_in_steadystate,
 						page_no_per_block,
 						over_provisioning_ratio,
 						Address_Mapping_Unit,
@@ -467,16 +472,21 @@ namespace SSD_Components
 						lpa_set_for_preconditioning,
 						layout_mapped)) {
 					const PPA_type valid_user_pages = layout_mapped;
+					const double mapped_pct = usable_logical_page_capacity > 0
+						? (100.0 * static_cast<double>(valid_user_pages)
+							/ static_cast<double>(usable_logical_page_capacity))
+						: 0.0;
 					PRINT_MESSAGE("Preconditioned stream " << stat->Stream_id
-						<< " via layout file: " << lpa_set_for_preconditioning.size()
-						<< " LPAs, mapped " << valid_user_pages)
+						<< " via layout file: " << no_of_logical_pages_in_steadystate
+						<< " target LPAs, mapped " << valid_user_pages << " ("
+						<< mapped_pct << "% of logical capacity)")
 					WorkloadPreconditioningRecord& record = workload_preconditioning_records_[stat->Stream_id];
 					record.Requested_total_occupancy_percent = (unsigned int)target_occupancy_percent;
 					record.Staged_application_occupancy_percent = (unsigned int)staged_percent_signed;
 					record.Background_occupancy_percent = (unsigned int)occupancy_percent;
 					record.Usable_logical_page_capacity = usable_logical_page_capacity;
-					record.Target_pages = static_cast<LPA_type>(lpa_set_for_preconditioning.size());
-					record.Selected_pages = static_cast<LPA_type>(lpa_set_for_preconditioning.size());
+					record.Target_pages = no_of_logical_pages_in_steadystate;
+					record.Selected_pages = no_of_logical_pages_in_steadystate;
 					record.Mapped_pages = valid_user_pages;
 					continue;
 				}
@@ -1149,6 +1159,10 @@ namespace SSD_Components
 			record.Target_pages = no_of_logical_pages_in_steadystate;
 			record.Selected_pages = (LPA_type)lpa_set_for_preconditioning.size();
 			record.Mapped_pages = valid_user_pages;
+		}
+
+		if (defer_mapping_table_store_on_flash) {
+			Address_Mapping_Unit->StoreMappingTableOnFlashAtStart();
 		}
 	}
 	

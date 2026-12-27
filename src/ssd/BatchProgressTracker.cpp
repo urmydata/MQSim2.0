@@ -42,14 +42,6 @@ namespace SSD_Components
 		if (r == nullptr || r->kvBatchId == 0) {
 			return;
 		}
-		for (auto it = batches_.begin(); it != batches_.end(); ) {
-			if (it->first != r->kvBatchId && it->second->openRequests == 0) {
-				delete it->second;
-				it = batches_.erase(it);
-			} else {
-				++it;
-			}
-		}
 		BatchProgressTracker* b = Acquire(r->kvBatchId);
 		if (b->openRequests == 0) {
 			b->firstArrival = Simulator->Time();
@@ -81,6 +73,10 @@ namespace SSD_Components
 		BatchProgressTracker* b = it->second;
 		if (b->openRequests > 0) {
 			b->openRequests--;
+		}
+		if (b->openRequests == 0) {
+			b->completedReadPages = 0;
+			b->firstArrival = 0;
 		}
 	}
 

@@ -203,8 +203,10 @@ namespace SSD_Components
 		std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, PageToTr>, ChipDieKeyHash> dieToPageToTr;
 		std::unordered_map<NVMTransactionFlash*, Flash_Transaction_Queue*> transactionOwnerQueue;
 		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash> pageEncounterOrder;
+		std::vector<std::pair<ChipDieKey, flash_page_ID_type>> chipPageEncounterOrder;
 
-		auto indexQueue = [this, &dieToPageToTr, &transactionOwnerQueue, &pageEncounterOrder](Flash_Transaction_Queue* q) {
+		auto indexQueue = [this, &dieToPageToTr, &transactionOwnerQueue, &pageEncounterOrder, &chipPageEncounterOrder,
+			targetChannel, targetChipID](Flash_Transaction_Queue* q) {
 			if (q == nullptr) return;
 			for (NVMTransactionFlash* tr : *q) {
 				if (!transactionIsReady(tr)) continue;
@@ -217,6 +219,9 @@ namespace SSD_Components
 				auto& pageMap = dieToPageToTr[chipDie];
 				if (pageMap.find(tr->address.PageID) == pageMap.end()) {
 					pageEncounterOrder[chipDie].push_back(tr->address.PageID);
+					if (chipDie.ChannelID == targetChannel && chipDie.ChipID == targetChipID) {
+						chipPageEncounterOrder.emplace_back(chipDie, tr->address.PageID);
+					}
 				}
 				pageMap[tr->address.PageID].push_back(tr);
 			}
@@ -225,9 +230,8 @@ namespace SSD_Components
 		indexQueue(sourceQueue2);
 
 		if (transactionType == Transaction_Type::READ && batch_straggler_enabled_) {
-			for (auto& dieEntry : pageEncounterOrder) {
-				PromoteStragglerPages(dieEntry.first, pageEncounterOrder, dieToPageToTr);
-			}
+			PromoteStragglerPagesAcrossChip(targetChannel, targetChipID, pageEncounterOrder, dieToPageToTr,
+				chipPageEncounterOrder);
 		}
 
 		flash_die_ID_type startDie = (sourceQueue1 != nullptr && sourceQueue1->size() > 0)
@@ -807,6 +811,60 @@ namespace SSD_Components
 		const unsigned int remaining = b->arrivedReadPages - b->completedReadPages;
 		const double ratio = static_cast<double>(b->completedReadPages) / static_cast<double>(b->arrivedReadPages);
 		return ratio >= straggler_completion_ratio_ || remaining <= straggler_remaining_pages_;
+	}
+
+	void TSUBase::PromoteStragglerPagesAcrossChip(
+		flash_channel_ID_type targetChannel,
+		flash_chip_ID_type targetChipID,
+		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,
+		const std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>, ChipDieKeyHash>& dieToPageToTr,
+		const std::vector<std::pair<ChipDieKey, flash_page_ID_type>>& chipPageEncounterOrder)
+	{
+		if (chipPageEncounterOrder.empty()) {
+			return;
+		}
+		std::vector<std::pair<ChipDieKey, flash_page_ID_type>> order = chipPageEncounterOrder;
+		const std::vector<std::pair<ChipDieKey, flash_page_ID_type>> before = order;
+		ChipDieKey promotionKey{targetChannel, targetChipID, 0};
+		if (batch_straggler_enabled_
+			&& straggler_consecutive_promotions_[promotionKey] >= straggler_max_consecutive_promotions_) {
+			if (kv_device_stats_ != nullptr) {
+				kv_device_stats_->KV_Straggler_Starvation_Cap_Hits++;
+			}
+			straggler_consecutive_promotions_[promotionKey] = 0;
+			return;
+		}
+		std::stable_partition(order.begin(), order.end(), [&](const std::pair<ChipDieKey, flash_page_ID_type>& slot) {
+			auto dieIt = dieToPageToTr.find(slot.first);
+			if (dieIt == dieToPageToTr.end()) {
+				return false;
+			}
+			auto pageIt = dieIt->second.find(slot.second);
+			if (pageIt == dieIt->second.end() || pageIt->second.empty()) {
+				return false;
+			}
+			for (NVMTransactionFlash* tr : pageIt->second) {
+				if (IsStragglerRead(tr)) {
+					return true;
+				}
+			}
+			return false;
+		});
+		if (order == before) {
+			return;
+		}
+		for (auto& dieEntry : pageEncounterOrder) {
+			if (dieEntry.first.ChannelID == targetChannel && dieEntry.first.ChipID == targetChipID) {
+				dieEntry.second.clear();
+			}
+		}
+		for (const auto& slot : order) {
+			pageEncounterOrder[slot.first].push_back(slot.second);
+		}
+		straggler_consecutive_promotions_[promotionKey]++;
+		if (kv_device_stats_ != nullptr) {
+			kv_device_stats_->KV_Straggler_Page_Promotions++;
+		}
 	}
 
 	void TSUBase::PromoteStragglerPages(const ChipDieKey& chipDie,

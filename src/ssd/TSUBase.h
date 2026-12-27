@@ -283,6 +283,12 @@ protected:
 	void PromoteStragglerPages(const ChipDieKey& chipDie,
 		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,
 		const std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>, ChipDieKeyHash>& dieToPageToTr);
+	void PromoteStragglerPagesAcrossChip(
+		flash_channel_ID_type targetChannel,
+		flash_chip_ID_type targetChipID,
+		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,
+		const std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>, ChipDieKeyHash>& dieToPageToTr,
+		const std::vector<std::pair<ChipDieKey, flash_page_ID_type>>& chipPageEncounterOrder);
 	sim_time_type EffectiveReadSuspendThreshold(const NVMTransactionFlash* frontTr, sim_time_type defaultThreshold) const;
 	sim_time_type oneShotBufferTimeout;
 	std::unordered_map<WordlineBufferKey, std::vector<BufferedWriteEntry>, WordlineBufferKeyHash> wordlineWriteBuffers;

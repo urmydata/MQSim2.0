@@ -522,6 +522,13 @@ void InputStreamManagerNVMe::segmentUserRequest(UserRequest *user_request)
 		lsa = lsa + transaction_size;
 		handled_sectors_count += transaction_size;
 	}
+	if (user_request->type == UserRequestType::WRITE && !user_request->transactionList.empty()) {
+		const unsigned int page_total = static_cast<unsigned int>(user_request->transactionList.size());
+		for (NVMTransaction* tr : user_request->transactionList) {
+			tr->copyKvMetadataFromUserRequest(user_request);
+			tr->kvPagesTotal = page_total;
+		}
+	}
 }
 
 bool InputStreamManagerNVMe::HasPendingStream()

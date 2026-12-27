@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -49,6 +50,8 @@ REGIMES = {
 
 # Layout file seeds ~95% watermark occupancy (§2.2); workload XML carries the same target.
 INITIAL_OCCUPANCY_PERCENTAGE = "95"
+# Layout working-set slice vs full logical namespace (95% target pages pending steady-state filler).
+MIN_MAPPED_FRAC_PCT = 0.1
 TRACE_ENGINE_STAMP = "lba-split-v1"
 
 
@@ -105,9 +108,9 @@ def run_one(
     ssd_tpl = (CONFIGS / ssd_tpl_name).read_text()
     wl_tpl = (CONFIGS / "workload_trace.xml").read_text()
     precond = True
-    use_layout_file = ablation.bimodal
-    if use_layout_file and not layout.is_file():
-        raise FileNotFoundError(f"bimodal ablation requires layout file: {layout}")
+    use_layout_file = True
+    if not layout.is_file():
+        raise FileNotFoundError(f"preconditioning layout required: {layout}")
     ssd_xml = render_template(
         ssd_tpl,
         {
@@ -126,9 +129,7 @@ def run_one(
             "TRACE_FILE": str((trace_dir / "kv.trace").resolve()),
             "SIDECAR_FILE": str((trace_dir / "kv.trace.sidecar").resolve()),
             "BATCH_LOG_PREFIX": str((run_dir / "kv").resolve()),
-            "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_PERCENTAGE
-            if ablation.bimodal
-            else "0",
+            "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_PERCENTAGE,
         },
     )
     (run_dir / "ssdconfig.xml").write_text(ssd_xml)
@@ -161,7 +162,19 @@ def run_one(
     )
     meta["returncode"] = proc.returncode
     meta["wall_seconds"] = round(time.time() - t0, 2)
-    meta["status"] = "ok" if proc.returncode == 0 else "failed"
+    mapped_pct: float | None = None
+    m = re.search(
+        r"mapped (\d+) \(([0-9.]+)% of logical capacity\)",
+        proc.stdout,
+    )
+    if m:
+        mapped_pct = float(m.group(2))
+    meta["mapped_frac_pct"] = mapped_pct
+    ok = proc.returncode == 0
+    if ok and mapped_pct is not None and mapped_pct < MIN_MAPPED_FRAC_PCT:
+        ok = False
+        meta["mapped_frac_fail"] = True
+    meta["status"] = "ok" if ok else "failed"
     (run_dir / "mqsim_stdout.txt").write_text(proc.stdout)
     (run_dir / "mqsim_stderr.txt").write_text(proc.stderr)
     return meta

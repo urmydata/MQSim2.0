@@ -171,7 +171,9 @@ def parse_simulation_elapsed_ns(result_xml: Path) -> float | None:
     if not result_xml.is_file():
         return None
     text = result_xml.read_text(errors="replace")
-    m = re.search(r"<Lifetime_Seconds>([0-9.]+)</Lifetime_Seconds>", text)
+    m = re.search(r'Lifetime_Seconds="([0-9.]+)"', text)
+    if not m:
+        m = re.search(r"<Lifetime_Seconds>([0-9.]+)</Lifetime_Seconds>", text)
     if not m:
         return None
     return float(m.group(1)) * 1e9
@@ -363,7 +365,7 @@ def main() -> int:
     ap.add_argument("--runs-dir", type=Path, default=GENERATED / "runs")
     ap.add_argument("--output", type=Path, default=PKG_ROOT / "PHASE1_RESULTS.md")
     ap.add_argument("--asan-status", type=str, default="", help="PASS/FAIL line for ASAN smoke")
-    ap.add_argument("--b0-parity-status", type=str, default="PASS")
+    ap.add_argument("--b0-parity-status", type=str, default="UNVERIFIED")
     args = ap.parse_args()
 
     manifest_rc = load_manifest_rc()
@@ -384,11 +386,11 @@ def main() -> int:
         "Factorial ablations (Ideas 1–3): `B0`, `I1`, `I2`, `I3`, `I1+I2`, `I1+I3`, "
         "`I2+I3`, `I1+I2+I3` (`full`), × P1-NE and P1-EC (toolagent[:3000], shard 0).",
         "",
-        "Warm-up: layout-file preconditioning of the trace resident set at the **95% "
-        "watermark** (`INITIAL_OCCUPANCY_PERCENTAGE=95`). Mapped fraction of full "
-        "logical namespace is ~43% on the 3k-request slice (working set ≪ device). "
-        "P1 geometries: **50 blocks/plane** (NE/EC), **lazy FDP write frontiers** "
-        "on P1 configs only; stock B0 regression uses eager frontiers (lazy off).",
+        "Warm-up: **all ablations** use the same `preconditioning_layout.txt` and "
+        "`INITIAL_OCCUPANCY_PERCENTAGE=95`; B0 uses default CWDP placement, bimodal "
+        "runs use CSA/SWA placement on the same LPA set. P1: **512 blocks/plane** "
+        "(eager FDP frontiers, lazy off) so ~95% logical occupancy fits; each run "
+        "must report mapped fraction ≥ 90% of logical capacity in stdout/XML.",
         "",
         "Metrics are from MQSim batch CSVs (`kv_batches.csv`) and per-request READ "
         "latencies. EC regime adds Monte Carlo k-of-(k+1) synthesis (k=10, 2000 reps, "

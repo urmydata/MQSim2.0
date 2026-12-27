@@ -877,12 +877,15 @@ namespace SSD_Components
 			
 			return true;
 		} else {//This is a write transaction
-			allocatePlaneForUserWrite((NVMTransactionFlashWR*)transaction);
-			//there are too few free pages remaining only for GC
-			if (_ftl->GC_and_WL_Unit->StopServicingWrites(transaction->address)){
+			auto* write_tr = (NVMTransactionFlashWR*)transaction;
+			allocatePlaneForUserWrite(write_tr);
+			if (_ftl->GC_and_WL_Unit->StopServicingWrites(write_tr->address)) {
 				return false;
 			}
-			allocatePageInPlaneForUserWrite((NVMTransactionFlashWR*)transaction, false);
+			allocatePageInPlaneForUserWrite(write_tr, false);
+			if (DeviceParameterSet::Enable_Bimodal_Placement && isLargeKvWrite(write_tr)) {
+				commitKvLargeTierPagePlaced(write_tr);
+			}
 			transaction->physicalAddressDetermined = true;
 			
 			return true;
@@ -1506,20 +1509,29 @@ namespace SSD_Components
 		}
 	}
 
-	void AddressMappingUnitPageLevel::StampLayoutPhysicalRuhFromGmt(stream_id_type stream_id,
-		const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh)
+	void AddressMappingUnitPageLevel::AllocateKvCsaPagesPreconditioning(const stream_id_type stream_id,
+		std::map<LPA_type, page_status_type>& lpa_list,
+		const FDPPlacementIdentifierType& placement)
 	{
-		AddressMappingDomain* domain = domains[stream_id];
-		for (const auto& [lpa, ruh] : lpa_to_ruh) {
-			const PPA_type ppa = domain->GlobalMappingTable[lpa].PPA;
-			if (ppa == NO_PPA) {
-				continue;
-			}
-			NVM::FlashMemory::PhysicalPageAddress address;
-			ppaToAddress(ppa, address);
-			PlaneBookKeepingType* plane_record = block_manager->GetPlaneBookkeepingEntry(address);
-			plane_record->Blocks[address.BlockID].reclaimGroupId = 0;
-			plane_record->Blocks[address.BlockID].reclaimUnitId = ruh;
+		if (lpa_list.empty()) {
+			return;
+		}
+		auto* fdp_mgr = dynamic_cast<FlashBlockManagerFDP*>(block_manager);
+		if (fdp_mgr == nullptr) {
+			PRINT_ERROR("CSA layout preconditioning requires FlashBlockManagerFDP")
+		}
+		for (const auto& lpa_entry : lpa_list) {
+			NVM::FlashMemory::PhysicalPageAddress plane_address;
+			allocatePlaneForPreconditioning(stream_id, lpa_entry.first, plane_address);
+			fdp_mgr->AllocateDataFrontierPagePreconditioning(stream_id, plane_address, placement);
+			const LPA_type lpa = lpa_entry.first;
+			const PPA_type ppa = addressToPpa(plane_address);
+			flash_controller->ChangeMemoryStatusPreconditioning(&plane_address, &lpa);
+			domains[stream_id]->GlobalMappingTable[lpa].PPA = ppa;
+			domains[stream_id]->GlobalMappingTable[lpa].reclaimGroupId = placement.reclaimGroupIdentifier;
+			domains[stream_id]->GlobalMappingTable[lpa].reclaimUnitId = placement.placementHandle;
+			domains[stream_id]->GlobalMappingTable[lpa].WrittenStateBitmap = lpa_entry.second;
+			domains[stream_id]->GlobalMappingTable[lpa].TimeStamp = 0;
 		}
 	}
 
@@ -2039,8 +2051,8 @@ namespace SSD_Components
 		}
 		if (DeviceParameterSet::Enable_Bimodal_Placement && transaction->source == Transaction_Source_Type::USERIO
 			&& transaction->userIORequest != nullptr && _ftl->TSU != nullptr) {
-			if (isLargeKvWrite(transaction->userIORequest)) {
-				applyKvLargeTierPlaneSelection(transaction);
+			if (isLargeKvWrite(transaction)) {
+				planKvLargeTierPlaneSelection(transaction);
 			} else {
 				applyKvSmallTierChipSelection(transaction, transaction->address);
 			}
@@ -2063,7 +2075,7 @@ namespace SSD_Components
 			block_manager->ResolveForegroundPlacementIdentifier(transaction);
 		}
 		if (!is_for_gc && DeviceParameterSet::Enable_Bimodal_Placement && fdpEnabled_
-			&& transaction->userIORequest != nullptr && isLargeKvWrite(transaction->userIORequest)) {
+			&& isLargeKvWrite(transaction)) {
 			const uint16_t swa = static_cast<uint16_t>(DeviceParameterSet::SWA_RUH_ID);
 			if (swa > 9) {
 				PRINT_ERROR("SWA_RUH_ID out of range: " << swa)
@@ -3441,18 +3453,34 @@ namespace SSD_Components
 		}
 	}
 
+	bool AddressMappingUnitPageLevel::isLargeKvSizeClass(KvSizeClass size_class, unsigned int size_in_byte) const
+	{
+		if (size_class == KvSizeClass::SWA) {
+			return true;
+		}
+		if (size_class == KvSizeClass::CSA) {
+			return false;
+		}
+		return size_in_byte > DeviceParameterSet::SWA_Size_Threshold_Bytes;
+	}
+
 	bool AddressMappingUnitPageLevel::isLargeKvWrite(const UserRequest* ur) const
 	{
 		if (ur == nullptr) {
 			return false;
 		}
-		if (ur->kvSizeClass == KvSizeClass::SWA) {
-			return true;
-		}
-		if (ur->kvSizeClass == KvSizeClass::CSA) {
+		return isLargeKvSizeClass(ur->kvSizeClass, ur->sizeInByte);
+	}
+
+	bool AddressMappingUnitPageLevel::isLargeKvWrite(const NVMTransaction* transaction) const
+	{
+		if (transaction == nullptr) {
 			return false;
 		}
-		return ur->sizeInByte > DeviceParameterSet::SWA_Size_Threshold_Bytes;
+		if (transaction->userIORequest != nullptr) {
+			return isLargeKvWrite(transaction->userIORequest);
+		}
+		return isLargeKvSizeClass(transaction->kvSizeClass, transaction->kvUserRequestSizeInByte);
 	}
 
 	void AddressMappingUnitPageLevel::applyKvSmallTierChipSelection(NVMTransactionFlashWR* transaction,
@@ -3488,6 +3516,10 @@ namespace SSD_Components
 
 	void AddressMappingUnitPageLevel::clearSwaRequestState(io_request_id_type request_id)
 	{
+		auto it = swa_request_placement_.find(request_id);
+		if (it != swa_request_placement_.end()) {
+			releaseSwaDieReservation(it->second, request_id);
+		}
 		swa_request_placement_.erase(request_id);
 	}
 
@@ -3518,20 +3550,35 @@ namespace SSD_Components
 		}
 	}
 
+	void AddressMappingUnitPageLevel::releaseSwaDieReservation(const SwaRequestPlacement& place,
+		io_request_id_type request_id)
+	{
+		if (!place.dieReserved) {
+			return;
+		}
+		auto it = swa_die_reserved_.find(place.dieKey);
+		if (it != swa_die_reserved_.end() && it->second == request_id) {
+			swa_die_reserved_.erase(it);
+		}
+	}
+
 	void AddressMappingUnitPageLevel::OnKvUserRequestCompleted(UserRequest* request)
 	{
 		if (request == nullptr || !DeviceParameterSet::Enable_Bimodal_Placement) {
 			return;
 		}
-		if (request->type == UserRequestType::WRITE && isLargeKvWrite(request)) {
+		auto it = swa_request_placement_.find(request->ID);
+		if (it != swa_request_placement_.end()) {
+			releaseSwaDieReservation(it->second, request->ID);
 			clearSwaRequestState(request->ID);
 		}
 	}
 
-	void AddressMappingUnitPageLevel::applyKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction)
+	void AddressMappingUnitPageLevel::planKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction)
 	{
 		UserRequest* ur = transaction->userIORequest;
-		if (ur == nullptr) {
+		const io_request_id_type reqId = ur != nullptr ? ur->ID : transaction->kvUserRequestId;
+		if (reqId.empty()) {
 			return;
 		}
 		AddressMappingDomain* domain = domains[transaction->Stream_id];
@@ -3540,29 +3587,62 @@ namespace SSD_Components
 		const unsigned int chips = domain->Chip_no;
 		const unsigned int diesPerChip = domain->Die_no;
 		const unsigned int totalDies = channels * chips * diesPerChip;
-		auto& place = swa_request_placement_[ur->ID];
+		auto& place = swa_request_placement_[reqId];
 		if (place.pagesPlaced == 0) {
-			place.pagesTotal = static_cast<unsigned int>(ur->transactionList.size());
-			const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
-			const unsigned int chIndex = k % channels;
-			const unsigned int chipIndex = (k / channels) % chips;
-			const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
-			place.ChannelID = domain->Channel_ids[chIndex];
-			place.ChipID = domain->Chip_ids[chipIndex];
-			place.DieID = domain->Die_ids[dieIndex];
+			if (ur != nullptr) {
+				place.pagesTotal = static_cast<unsigned int>(ur->transactionList.size());
+			} else if (transaction->kvPagesTotal > 0) {
+				place.pagesTotal = transaction->kvPagesTotal;
+			}
+			for (unsigned int attempt = 0; attempt < (totalDies > 0 ? totalDies : 1u); attempt++) {
+				const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
+				const unsigned int chIndex = k % channels;
+				const unsigned int chipIndex = (k / channels) % chips;
+				const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
+				const SwaDieReservationKey candidate{
+					domain->Channel_ids[chIndex],
+					domain->Chip_ids[chipIndex],
+					domain->Die_ids[dieIndex]};
+				auto owner = swa_die_reserved_.find(candidate);
+				if (owner != swa_die_reserved_.end() && owner->second != reqId) {
+					continue;
+				}
+				place.ChannelID = candidate.ChannelID;
+				place.ChipID = candidate.ChipID;
+				place.DieID = candidate.DieID;
+				place.dieKey = candidate;
+				swa_die_reserved_[candidate] = reqId;
+				place.dieReserved = true;
+				break;
+			}
 		}
 		const unsigned int pageIdx = place.pagesPlaced;
 		const flash_plane_ID_type plane = domain->Plane_ids[pageIdx % planeCount];
-		place.pagesPlaced++;
 		transaction->address.PlaneID = plane;
 		transaction->address.DieID = place.DieID;
 		transaction->address.ChipID = place.ChipID;
 		transaction->address.ChannelID = place.ChannelID;
 		device_stats_.KV_Bimodal_Large_Tier_Placements++;
 		device_stats_.KV_SWA_Plane_Aligned_Writes++;
+	}
+
+	void AddressMappingUnitPageLevel::commitKvLargeTierPagePlaced(NVMTransactionFlashWR* transaction)
+	{
+		UserRequest* ur = transaction->userIORequest;
+		const io_request_id_type reqId = ur != nullptr ? ur->ID : transaction->kvUserRequestId;
+		if (reqId.empty()) {
+			return;
+		}
+		auto it = swa_request_placement_.find(reqId);
+		if (it == swa_request_placement_.end()) {
+			return;
+		}
+		SwaRequestPlacement& place = it->second;
+		place.pagesPlaced++;
 		if (place.pagesTotal > 0 && place.pagesPlaced >= place.pagesTotal) {
 			padSwaSuperpageTailIfNeeded(transaction->Stream_id, place);
-			clearSwaRequestState(ur->ID);
+			releaseSwaDieReservation(place, reqId);
+			clearSwaRequestState(reqId);
 		}
 	}
 

@@ -82,6 +82,7 @@
     <ClCompile Include="src\ssd\NVMPHYBase.cpp" />
     <ClCompile Include="src\ssd\NVMPHYONFI.cpp" />
     <ClCompile Include="src\ssd\NVMPHYONFINVDDR2.cpp" />
+    <ClCompile Include="src\ssd\NVMTransaction.cpp" />
     <ClCompile Include="src\ssd\NVMTransactionFlash.cpp" />
     <ClCompile Include="src\ssd\NVMTransactionFlashER.cpp" />
     <ClCompile Include="src\ssd\NVMTransactionFlashRD.cpp" />

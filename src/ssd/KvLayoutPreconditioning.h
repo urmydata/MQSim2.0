@@ -17,6 +17,7 @@ namespace SSD_Components
 	bool ApplyKvLayoutPreconditioning(
 		const std::string& layout_path,
 		stream_id_type stream_id,
+		LPA_type target_logical_pages,
 		unsigned int page_no_per_block,
 		double over_provisioning_ratio,
 		AddressMappingUnitBase* address_mapping_unit,
