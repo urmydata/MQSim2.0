@@ -204,5 +204,7 @@ The **Read_BW > 100 MB/s** guard cannot pass at this `time_scale` without violat
 
 Completed batches **N=1851**, batch **p99 ≈ 8137 ms**. Representative slow batch **#189** (~16.1 s): host queue p99 **1 µs** vs device_response p99 **≈ batch latency** → tail is **device-side** (flash program/erase, GC, suspend), not NVMe admission backlog. MQSim serviced **157690/157690** requests on this run.
 
-**I1 host backlog vs B0 (hypothesis pre-fix):** I1 expands each large KV write into many plane-aligned flash transactions and holds per-die SWA reservations until all pages complete; combined with the crash/leaked state, NVMe admission (`CanAcceptMoreUserIO=FALSE`) can persist with **zero** parked overfull planes—backpressure from die reservation / multi-page fan-out rather than GC plane stall. B0 uses stock placement with no SWA hold. Re-verify after UAF fix.
+**I1 host backlog vs B0 (post-UAF, release `ne_I1` @ 3000):** No crash; quiescence with **Submission_backlog=65525**, **CanAcceptMoreUserIO=FALSE**, **parked overfull=0**, **79 planes** below GC threshold **with** eligible victims. Serviced **17848/157690** requests. Tail latency is device-side on B0 (batch #189 queue ≈1 µs vs device ≈16 s); on I1 the stall is **NVMe/cache admission** with few in-flight host slots (10) while the SWA path fans out writes — the fallback `assignDie` path could **overwrite** `swa_die_reserved_` for another request when all dies appear busy, orphaning reservations and pinning dies indefinitely.
+
+**Planned fix:** `assignDie` refuses to steal another request's die; if no die is available on the first page of a large write, skip SWA die pinning for that request (stock CWDP placement).
 

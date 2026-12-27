@@ -3650,23 +3650,7 @@ namespace SSD_Components
 			} else if (transaction->userIORequest != nullptr) {
 				place.pagesTotal = static_cast<unsigned int>(transaction->userIORequest->transactionList.size());
 			}
-			auto assignDie = [&](unsigned int k) {
-				const unsigned int chIndex = k % channels;
-				const unsigned int chipIndex = (k / channels) % chips;
-				const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
-				const SwaDieReservationKey candidate{
-					domain->Channel_ids[chIndex],
-					domain->Chip_ids[chipIndex],
-					domain->Die_ids[dieIndex]};
-				place.ChannelID = candidate.ChannelID;
-				place.ChipID = candidate.ChipID;
-				place.DieID = candidate.DieID;
-				place.dieKey = candidate;
-				swa_die_reserved_[candidate] = reqId;
-				place.dieReserved = true;
-			};
-			for (unsigned int attempt = 0; attempt < (totalDies > 0 ? totalDies : 1u); attempt++) {
-				const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
+			auto assignDie = [&](unsigned int k) -> bool {
 				const unsigned int chIndex = k % channels;
 				const unsigned int chipIndex = (k / channels) % chips;
 				const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
@@ -3676,30 +3660,28 @@ namespace SSD_Components
 					domain->Die_ids[dieIndex]};
 				auto owner = swa_die_reserved_.find(candidate);
 				if (owner != swa_die_reserved_.end() && owner->second != reqId) {
-					continue;
+					return false;
 				}
-				assignDie(k);
-				break;
+				place.ChannelID = candidate.ChannelID;
+				place.ChipID = candidate.ChipID;
+				place.DieID = candidate.DieID;
+				place.dieKey = candidate;
+				swa_die_reserved_[candidate] = reqId;
+				place.dieReserved = true;
+				return true;
+			};
+			for (unsigned int attempt = 0; attempt < (totalDies > 0 ? totalDies : 1u); attempt++) {
+				const unsigned int k = swa_global_die_rr_++ % (totalDies > 0 ? totalDies : 1);
+				if (assignDie(k)) {
+					break;
+				}
 			}
-			if (!place.dieReserved && totalDies > 0) {
-				unsigned int bestK = 0;
-				unsigned int bestLoad = std::numeric_limits<unsigned int>::max();
-				for (unsigned int k = 0; k < totalDies; k++) {
-					const unsigned int chIndex = k % channels;
-					const unsigned int chipIndex = (k / channels) % chips;
-					const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
-					const SwaDieReservationKey candidate{
-						domain->Channel_ids[chIndex],
-						domain->Chip_ids[chipIndex],
-						domain->Die_ids[dieIndex]};
-					const unsigned int load = static_cast<unsigned int>(
-						swa_die_reserved_.count(candidate) > 0 ? 1u : 0u);
-					if (load < bestLoad) {
-						bestLoad = load;
-						bestK = k;
-					}
-				}
-				assignDie(bestK);
+			if (!place.dieReserved) {
+				/* All dies are reserved by other in-flight superpages — do not steal
+				 * another request's reservation (that orphans SWA state and deadlocks
+				 * NVMe admission). Fall back to stock CWDP placement for this write. */
+				swa_request_placement_.erase(reqId);
+				return;
 			}
 		}
 		const unsigned int pageIdx = place.pagesPlaced;
