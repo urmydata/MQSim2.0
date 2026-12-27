@@ -256,7 +256,7 @@ def analyze_run(run_dir: Path) -> RunMetrics | None:
     kv = parse_kv_counters(result_xml)
     rc = 0
     stderr = run_dir / "mqsim_stderr.txt"
-    if stderr.is_file() and "error" in stderr.read().lower():
+    if stderr.is_file() and "error" in stderr.read_text(encoding="utf-8", errors="replace").lower():
         rc = 1
     if dropped:
         rc = 1
