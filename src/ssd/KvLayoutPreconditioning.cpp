@@ -9,15 +9,51 @@
 #include <vector>
 
 #include "../nvm_chip/FlashMemory/PhysicalPageAddress.h"
-#include "../utils/StringTools.h"
+#include "../utils/HelperFunctions.h"
 #include "AddressMappingUnitPageLevel.h"
 #include "DeviceParameterSet.h"
+#include "GCAndWLUnitBase.h"
 
 namespace SSD_Components
 {
 	namespace
 	{
-		static void buildStreamingSteadyState(unsigned int page_no_per_block, double rho,
+		static void trimToken(std::string& t)
+		{
+			const auto not_space = [](unsigned char c) { return !std::isspace(c); };
+			t.erase(t.begin(), std::find_if(t.begin(), t.end(), not_space));
+			t.erase(std::find_if(t.rbegin(), t.rend(), not_space).base(), t.end());
+		}
+
+		static void trimLineCr(std::string& line)
+		{
+			if (!line.empty() && line.back() == '\r') {
+				line.pop_back();
+			}
+		}
+
+		static void splitLine(std::string line, char delimiter, std::vector<std::string>& out)
+		{
+			out.clear();
+			std::string token;
+			for (char c : line) {
+				if (c == delimiter) {
+					out.push_back(token);
+					token.clear();
+				} else {
+					token.push_back(c);
+				}
+			}
+			out.push_back(token);
+		}
+
+		static void buildRgaSteadyState(
+			unsigned int page_no_per_block,
+			double initial_occupancy_ratio,
+			double over_provisioning_ratio,
+			unsigned int block_no_per_plane,
+			unsigned int gc_free_block_threshold,
+			unsigned int rga_set_size,
 			std::vector<double>& out)
 		{
 			out.clear();
@@ -26,8 +62,129 @@ namespace SSD_Components
 				out[0] = 1.0;
 				return;
 			}
-			out[0] = 1.0 - rho;
-			out[page_no_per_block] = rho;
+			const double rho = initial_occupancy_ratio * (1.0 - over_provisioning_ratio)
+				/ (1.0 - static_cast<double>(gc_free_block_threshold)
+					/ static_cast<double>(block_no_per_plane > 0 ? block_no_per_plane : 1));
+			for (unsigned int i = 0; i <= page_no_per_block; i++) {
+				out[i] = Utils::BinomialProbability(page_no_per_block, i, rho);
+			}
+			const Utils::SteadyStateSolverReport report = Utils::Euler_estimation(
+				out, page_no_per_block, rho, static_cast<int>(rga_set_size),
+				0.001, 0.0000000001, Utils::kSteadyStateMaxIterations);
+			if (report.Status != Utils::SteadyStateSolverStatus::Converged) {
+				PRINT_ERROR("KV layout filler steady-state solver failed: " << Utils::ToCString(report.Status))
+			}
+		}
+
+		static void log_plane_gc_victim_stats(
+			GCAndWLUnitBase* gc_and_wl_unit,
+			FlashBlockManagerBase* block_manager)
+		{
+			if (gc_and_wl_unit == nullptr || block_manager == nullptr) {
+				return;
+			}
+			const auto& flash = DeviceParameterSet::Flash_Parameters;
+			unsigned int planes_with_victim = 0;
+			unsigned int planes_without_victim = 0;
+			uint64_t total_invalid = 0;
+			uint64_t total_valid = 0;
+			for (unsigned int ch = 0; ch < DeviceParameterSet::Flash_Channel_Count; ch++) {
+				for (unsigned int chip = 0; chip < DeviceParameterSet::Chip_No_Per_Channel; chip++) {
+					for (unsigned int die = 0; die < flash.Die_No_Per_Chip; die++) {
+						for (unsigned int plane = 0; plane < flash.Plane_No_Per_Die; plane++) {
+							NVM::FlashMemory::PhysicalPageAddress addr(
+								static_cast<flash_channel_ID_type>(ch),
+								static_cast<flash_chip_ID_type>(chip),
+								static_cast<flash_die_ID_type>(die),
+								static_cast<flash_plane_ID_type>(plane), 0, 0);
+							if (gc_and_wl_unit->HasEligibleGcVictim(addr)) {
+								planes_with_victim++;
+							} else {
+								planes_without_victim++;
+							}
+							SSD_Components::PlaneBookKeepingType* pbke =
+								block_manager->GetPlaneBookkeepingEntry(addr);
+							total_invalid += pbke->Invalid_pages_count;
+							total_valid += pbke->Valid_pages_count;
+						}
+					}
+				}
+			}
+			const uint64_t denom = total_valid + total_invalid;
+			const double invalid_pct = denom > 0
+				? (100.0 * static_cast<double>(total_invalid) / static_cast<double>(denom))
+				: 0.0;
+			PRINT_MESSAGE("KV preconditioning GC victims: planes_with_eligible_victim="
+				<< planes_with_victim << " planes_without=" << planes_without_victim
+				<< " invalid_page_pct=" << invalid_pct)
+		}
+
+		static void seed_mapped_overwrite_garbage(
+			AddressMappingUnitPageLevel* page_level,
+			stream_id_type stream_id,
+			const std::map<LPA_type, page_status_type>& mapped_lpas,
+			int seed,
+			unsigned int overwrite_pct)
+		{
+			if (mapped_lpas.empty() || overwrite_pct == 0) {
+				return;
+			}
+			std::vector<LPA_type> ordered;
+			ordered.reserve(mapped_lpas.size());
+			for (const auto& [lpa, _] : mapped_lpas) {
+				ordered.push_back(lpa);
+			}
+			std::mt19937 rng(static_cast<uint32_t>(seed ^ 0xc0deU));
+			std::shuffle(ordered.begin(), ordered.end(), rng);
+			std::size_t target =
+				std::max<std::size_t>(1, ordered.size() * overwrite_pct / 100);
+			const std::size_t cap = 12000;
+			if (target > cap) {
+				target = cap;
+			}
+			const FDPPlacementIdentifierType cold_bg_placement(0, 1);
+			std::size_t overwritten = 0;
+			for (LPA_type lpa : ordered) {
+				if (overwritten >= target) {
+					break;
+				}
+				if (page_level->OverwriteUserPagePreconditioning(stream_id, lpa, cold_bg_placement)) {
+					overwritten++;
+				}
+			}
+			PRINT_MESSAGE("KV preconditioning layout garbage seed: overwrote " << overwritten
+				<< " mapped pages (target " << target << ", " << overwrite_pct << "%)")
+		}
+
+		static void seed_filler_block_garbage(
+			AddressMappingUnitPageLevel* page_level,
+			stream_id_type stream_id,
+			const std::unordered_set<LPA_type>& filler_lpas,
+			int seed)
+		{
+			if (filler_lpas.empty()) {
+				return;
+			}
+			std::vector<LPA_type> ordered(filler_lpas.begin(), filler_lpas.end());
+			std::mt19937 rng(static_cast<uint32_t>(seed ^ 0x9a37U));
+			std::shuffle(ordered.begin(), ordered.end(), rng);
+			std::size_t target_overwrites =
+				std::max<std::size_t>(1, ordered.size() * 5 / 100);
+			if (target_overwrites > 12000) {
+				target_overwrites = 12000;
+			}
+			const FDPPlacementIdentifierType cold_bg_placement(0, 1);
+			std::size_t overwritten = 0;
+			for (LPA_type lpa : ordered) {
+				if (overwritten >= target_overwrites) {
+					break;
+				}
+				if (page_level->OverwriteUserPagePreconditioning(stream_id, lpa, cold_bg_placement)) {
+					overwritten++;
+				}
+			}
+			PRINT_MESSAGE("KV preconditioning garbage seed: overwrote " << overwritten
+				<< " filler pages (target " << target_overwrites << ")")
 		}
 
 		static uint16_t parseRuh(const std::string& token)
@@ -76,15 +233,6 @@ namespace SSD_Components
 				<< " avg=" << avg << " max=" << max_free)
 		}
 
-		static void trimToken(std::string& c)
-		{
-			while (!c.empty() && std::isspace(static_cast<unsigned char>(c.back()))) {
-				c.pop_back();
-			}
-			while (!c.empty() && std::isspace(static_cast<unsigned char>(c.front()))) {
-				c.erase(c.begin());
-			}
-		}
 	} // namespace
 
 	bool ApplyKvLayoutPreconditioning(
@@ -117,12 +265,12 @@ namespace SSD_Components
 		std::unordered_set<LPA_type> seen_lp;
 		std::string line;
 		while (std::getline(in, line)) {
-			Utils::HelperFunctions::RemoveCr(line);
+			trimLineCr(line);
 			if (line.empty() || line[0] == '#') {
 				continue;
 			}
 			std::vector<std::string> cols;
-			Utils::HelperFunctions::Tokenize(line, ' ', cols);
+			splitLine(line, ' ', cols);
 			for (auto& c : cols) {
 				trimToken(c);
 			}
@@ -170,9 +318,24 @@ namespace SSD_Components
 		}
 		const double occupancy = static_cast<double>(target_logical_pages)
 			/ static_cast<double>(capacity > 0 ? capacity : 1);
-		const double rho = occupancy * (1.0 - over_provisioning_ratio);
+		const unsigned int block_no_per_plane = DeviceParameterSet::Flash_Parameters.Block_No_Per_Plane;
+		const unsigned int gc_threshold_blocks =
+			gc_and_wl_unit != nullptr
+			? gc_and_wl_unit->GetMinimumNumberOfFreeBlocksBeforeGC()
+			: 1u;
+		const unsigned int rga_set_size = gc_and_wl_unit != nullptr
+			? gc_and_wl_unit->GetGCPolicySpecificParameter()
+			: 30u;
 		std::vector<double> steadystate;
-		buildStreamingSteadyState(page_no_per_block, rho, steadystate);
+		buildRgaSteadyState(
+			page_no_per_block,
+			occupancy,
+			over_provisioning_ratio,
+			block_no_per_plane,
+			gc_threshold_blocks,
+			rga_set_size > 0 ? rga_set_size : 30u,
+			steadystate);
+		std::unordered_set<LPA_type> filler_lpas;
 
 		auto* page_level = dynamic_cast<AddressMappingUnitPageLevel*>(address_mapping_unit);
 		if (page_level == nullptr) {
@@ -188,6 +351,11 @@ namespace SSD_Components
 			}
 		}
 		const LPA_type layout_lp_count = static_cast<LPA_type>(lpa_union_out.size());
+		if (layout_lp_count > target_logical_pages) {
+			PRINT_ERROR("Trace layout working set (" << layout_lp_count
+				<< " LPAs) exceeds preconditioning target (" << target_logical_pages
+				<< "). Lower watermark_frac in run_phase1.py.")
+		}
 		const LPA_type filler_target = target_logical_pages > layout_lp_count
 			? target_logical_pages - layout_lp_count
 			: 0;
@@ -207,11 +375,15 @@ namespace SSD_Components
 				filler_lp[lpa] = FULL_PROGRAMMED_PAGE;
 				lpa_union_out[lpa] = FULL_PROGRAMMED_PAGE;
 				seen_lp.insert(lpa);
+				filler_lpas.insert(lpa);
 			}
 			if (!filler_lp.empty()) {
 				const FDPPlacementIdentifierType cold_bg_placement(0, 1);
 				page_level->AllocateAddressPreconditioning(
 					stream_id, filler_lp, steadystate, cold_bg_placement, preconditioning_seed);
+			}
+			if (!filler_lpas.empty()) {
+				seed_filler_block_garbage(page_level, stream_id, filler_lpas, preconditioning_seed);
 			}
 		}
 
@@ -229,14 +401,20 @@ namespace SSD_Components
 			for (SwaRow& row : swa_rows) {
 				page_level->AllocateKvSwSuperpagePreconditioning(stream_id, row.lpas, swa_placement);
 			}
+			std::map<LPA_type, page_status_type> layout_only;
+			for (const auto& [lpa, status] : lpa_union_out) {
+				if (filler_lpas.find(lpa) == filler_lpas.end()) {
+					layout_only[lpa] = status;
+				}
+			}
+			seed_mapped_overwrite_garbage(page_level, stream_id, layout_only, preconditioning_seed, 1);
 		}
 
-		const LPA_type verify_target = target_logical_pages > layout_lp_count
-			? target_logical_pages
-			: layout_lp_count;
+		const LPA_type verify_target = target_logical_pages;
 		mapped_pages_out = address_mapping_unit->VerifyPreconditionedState(stream_id, verify_target);
 
 		log_plane_free_block_stats(block_manager);
+		log_plane_gc_victim_stats(gc_and_wl_unit, block_manager);
 
 		const double mapped_frac = static_cast<double>(mapped_pages_out)
 			/ static_cast<double>(capacity > 0 ? capacity : 1);

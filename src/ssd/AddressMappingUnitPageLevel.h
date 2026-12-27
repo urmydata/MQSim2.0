@@ -252,6 +252,13 @@ namespace SSD_Components
 		void AllocateKvCsaPagesPreconditioning(const stream_id_type stream_id,
 			std::map<LPA_type, page_status_type>& lpa_list,
 			const FDPPlacementIdentifierType& placement);
+		/* Mark one mapped user page invalid on flash during KV preconditioning garbage seeding. */
+		bool InvalidateMappedUserPagePreconditioning(const stream_id_type stream_id, LPA_type lpa);
+		/* Host-style overwrite during preconditioning: invalidate the old PPA and program a new one. */
+		bool OverwriteUserPagePreconditioning(
+			const stream_id_type stream_id,
+			LPA_type lpa,
+			const FDPPlacementIdentifierType& placement);
 		void AnnotateLayoutFdpRuh(stream_id_type stream_id,
 			const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh);
 		int LoadCMTPreconditioning(stream_id_type stream_id, LPA_type lpa) override;

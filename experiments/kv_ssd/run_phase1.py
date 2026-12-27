@@ -24,10 +24,11 @@ DEFAULT_MQSIM = REPO_ROOT / "MQSim"
 CONFIGS = PKG_ROOT / "configs"
 
 TRACE_GEOMETRY_VERSION = "p1-256plane-v1"
-TIME_SCALE = {"non_ec": 24.3, "ec": 141.3}
+# Arrival timestamps use ts_ms*1e6/time_scale. Lower => denser load (higher Read BW).
+TIME_SCALE = {"non_ec": 0.12, "ec": 0.65}
 
 # Layout file seeds ~95% watermark occupancy (§2.2); workload XML carries the same target.
-INITIAL_OCCUPANCY_PERCENTAGE = "90"
+INITIAL_OCCUPANCY_BY_REGIME = {"ne": "90", "ec": "84"}
 MIN_MAPPED_FRAC_PCT = 90.0
 
 
@@ -91,7 +92,7 @@ def ensure_traces(
     input_path: Path,
     max_requests: int,
     *,
-    watermark_frac: float = 0.88,
+    watermark_frac: float = 0.70,
     trim_on: bool = True,
 ) -> None:
     import shutil
@@ -164,7 +165,7 @@ def run_one(
             "TRACE_FILE": str((trace_dir / "kv.trace").resolve()),
             "SIDECAR_FILE": str((trace_dir / "kv.trace.sidecar").resolve()),
             "BATCH_LOG_PREFIX": str((run_dir / "kv").resolve()),
-            "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_PERCENTAGE,
+            "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_BY_REGIME[regime_key],
         },
     )
     (run_dir / "ssdconfig.xml").write_text(ssd_xml)

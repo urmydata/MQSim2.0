@@ -965,7 +965,8 @@ namespace SSD_Components
 		};
 
 		std::set<PPA_type> seen_ppas;
-		LPA_type mapped_pages = 0;
+		LPA_type mapped_logical_pages = 0;
+		LPA_type mapped_valid_user_pages = 0;
 		for (LPA_type lpa = 0; lpa < domain->availableLogicalPageNo; lpa++) {
 			const PPA_type ppa = domain->GlobalMappingTable[lpa].PPA;
 			if (ppa == NO_PPA) {
@@ -975,7 +976,7 @@ namespace SSD_Components
 				}
 				continue;
 			}
-			mapped_pages++;
+			mapped_logical_pages++;
 
 			// (1a) Valid within the complete physical device geometry -- checked
 			// BEFORE any address decoding, so ppaToAddress below never runs on an
@@ -1014,26 +1015,30 @@ namespace SSD_Components
 					<< "translation data, not user data.")
 			}
 
-			if (!seen_ppas.insert(ppa).second) {
-				PRINT_ERROR("Preconditioning mapped more than one LPA of stream " << stream_id
-					<< " to physical page " << ppa << ". Two logical pages cannot share one current physical page.")
-			}
+			const bool page_valid = block_manager->IsPageValid(&owning_block, address.PageID);
+			if (page_valid) {
+				if (!seen_ppas.insert(ppa).second) {
+					PRINT_ERROR("Preconditioning mapped more than one LPA of stream " << stream_id
+						<< " to physical page " << ppa << ". Two logical pages cannot share one current physical page.")
+				}
 
-			// (1d) The physical page must name this LPA back.  A one-way mapping
-			// survives preconditioning but breaks garbage collection, which reads
-			// the page metadata to discover what it is moving.
-			LPA_type recorded_lpa = NO_LPA;
-			flash_controller->ReadMemoryStatusPreconditioning(&address, &recorded_lpa);
-			if (recorded_lpa != lpa) {
-				PRINT_ERROR("Physical page " << ppa << " is mapped from LPA " << lpa << " of stream "
-					<< stream_id << " but its own metadata names LPA " << recorded_lpa << ".")
+				// (1d) The physical page must name this LPA back.  A one-way mapping
+				// survives preconditioning but breaks garbage collection, which reads
+				// the page metadata to discover what it is moving.
+				LPA_type recorded_lpa = NO_LPA;
+				flash_controller->ReadMemoryStatusPreconditioning(&address, &recorded_lpa);
+				if (recorded_lpa != lpa) {
+					PRINT_ERROR("Physical page " << ppa << " is mapped from LPA " << lpa << " of stream "
+						<< stream_id << " but its own metadata names LPA " << recorded_lpa << ".")
+				}
+				mapped_valid_user_pages++;
 			}
 		}
 
-		if (mapped_pages != expected_mapped_pages) {
+		if (mapped_logical_pages != expected_mapped_pages) {
 			PRINT_ERROR("Preconditioning was asked to populate " << expected_mapped_pages
 				<< " logical pages for stream " << stream_id << " but the mapping table holds "
-				<< mapped_pages << ". Silent degradation of requested occupancy is not allowed.")
+				<< mapped_logical_pages << ". Silent degradation of requested occupancy is not allowed.")
 		}
 
 		/* Translation pages: valid physical pages that hold mapping data, not user
@@ -1168,10 +1173,10 @@ namespace SSD_Components
 			}
 		}
 
-		if (owned_user_data_pages != (PPA_type)mapped_pages) {
+		if (owned_user_data_pages != (PPA_type)mapped_valid_user_pages) {
 			PRINT_ERROR("Stream " << stream_id << " owns " << owned_user_data_pages
 				<< " valid user-data pages by block ownership, but the mapping table accounts for only "
-				<< mapped_pages << ".")
+				<< mapped_valid_user_pages << " currently valid mappings.")
 		}
 		if (owned_translation_pages != translation_pages) {
 			PRINT_ERROR("Stream " << stream_id << " owns " << owned_translation_pages
@@ -1179,7 +1184,7 @@ namespace SSD_Components
 				<< translation_pages << ".")
 		}
 
-		return (PPA_type)mapped_pages;
+		return (PPA_type)mapped_logical_pages;
 	}
 
 	void AddressMappingUnitPageLevel::AllocateAddressPreconditioning(const stream_id_type stream_id, std::map<LPA_type, page_status_type>& lpa_list, std::vector<double>& steady_state_distribution, const FDPPlacementIdentifierType& placement, int preconditioning_seed)
@@ -1507,6 +1512,57 @@ namespace SSD_Components
 			domain->GlobalMappingTable[lpa].reclaimGroupId = 0;
 			domain->GlobalMappingTable[lpa].reclaimUnitId = ruh;
 		}
+	}
+
+	bool AddressMappingUnitPageLevel::InvalidateMappedUserPagePreconditioning(const stream_id_type stream_id, LPA_type lpa)
+	{
+		AddressMappingDomain* domain = domains[stream_id];
+		if (lpa >= domain->availableLogicalPageNo) {
+			return false;
+		}
+		const PPA_type ppa = domain->GlobalMappingTable[lpa].PPA;
+		if (ppa == NO_PPA) {
+			return false;
+		}
+		NVM::FlashMemory::PhysicalPageAddress address;
+		ppaToAddress(ppa, address);
+		block_manager->InvalidatePage(address);
+		return true;
+	}
+
+	bool AddressMappingUnitPageLevel::OverwriteUserPagePreconditioning(
+		const stream_id_type stream_id,
+		LPA_type lpa,
+		const FDPPlacementIdentifierType& placement)
+	{
+		AddressMappingDomain* domain = domains[stream_id];
+		if (lpa >= domain->availableLogicalPageNo) {
+			return false;
+		}
+		const page_status_type written_state = domain->GlobalMappingTable[lpa].WrittenStateBitmap;
+		const PPA_type old_ppa = domain->GlobalMappingTable[lpa].PPA;
+		if (old_ppa == NO_PPA) {
+			return false;
+		}
+		NVM::FlashMemory::PhysicalPageAddress old_address;
+		ppaToAddress(old_ppa, old_address);
+		block_manager->InvalidatePage(old_address);
+
+		auto* fdp_mgr = dynamic_cast<FlashBlockManagerFDP*>(block_manager);
+		if (fdp_mgr == nullptr) {
+			PRINT_ERROR("KV overwrite preconditioning requires FlashBlockManagerFDP")
+		}
+		NVM::FlashMemory::PhysicalPageAddress plane_address;
+		allocatePlaneForPreconditioning(stream_id, lpa, plane_address);
+		fdp_mgr->AllocateDataFrontierPagePreconditioning(stream_id, plane_address, placement);
+		const PPA_type new_ppa = addressToPpa(plane_address);
+		flash_controller->ChangeMemoryStatusPreconditioning(&plane_address, &lpa);
+		domain->GlobalMappingTable[lpa].PPA = new_ppa;
+		domain->GlobalMappingTable[lpa].reclaimGroupId = placement.reclaimGroupIdentifier;
+		domain->GlobalMappingTable[lpa].reclaimUnitId = placement.placementHandle;
+		domain->GlobalMappingTable[lpa].WrittenStateBitmap = written_state;
+		domain->GlobalMappingTable[lpa].TimeStamp = 0;
+		return true;
 	}
 
 	void AddressMappingUnitPageLevel::AllocateKvCsaPagesPreconditioning(const stream_id_type stream_id,
@@ -2050,7 +2106,7 @@ namespace SSD_Components
 				PRINT_ERROR("Unknown plane allocation scheme type!")
 		}
 		if (DeviceParameterSet::Enable_Bimodal_Placement && transaction->source == Transaction_Source_Type::USERIO
-			&& transaction->userIORequest != nullptr && _ftl->TSU != nullptr) {
+			&& _ftl->TSU != nullptr) {
 			if (isLargeKvWrite(transaction)) {
 				planKvLargeTierPlaneSelection(transaction);
 			} else {
@@ -3477,9 +3533,8 @@ namespace SSD_Components
 		if (transaction == nullptr) {
 			return false;
 		}
-		if (transaction->userIORequest != nullptr) {
-			return isLargeKvWrite(transaction->userIORequest);
-		}
+		/* Use the transaction's copied KV metadata: userIORequest may already be
+		 * freed when PHY completion re-enters the mapping layer (barrier removal). */
 		return isLargeKvSizeClass(transaction->kvSizeClass, transaction->kvUserRequestSizeInByte);
 	}
 

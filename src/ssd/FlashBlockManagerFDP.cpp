@@ -329,6 +329,10 @@ namespace SSD_Components
         page_address.BlockID = plane_record->Data_wf[id]->BlockID;
         page_address.PageID = plane_record->Data_wf[id]->Current_page_write_index++;
         programTransactionIssued(page_address);
+        /* Instantaneous preconditioning program: no PHY completion event is
+         * scheduled, so balance the issued counter now (same pattern as
+         * StoreMappingTableOnFlashAtStart's ProgramTransactionServiced). */
+        ProgramTransactionServiced(page_address);
 
         if (plane_record->Data_wf[id]->Current_page_write_index == pagesPerBlock) {
             plane_record->Data_wf[id] = plane_record->getAFreeBlock(false);
