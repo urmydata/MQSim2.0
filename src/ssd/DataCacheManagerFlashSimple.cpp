@@ -299,6 +299,7 @@ namespace SSD_Components
 				<< (unsigned)tr->address.PlaneID << ")"
 				<< " pool=" << (entry.second ? "DRAM" : "SRAM")
 				<< " staging_pending=" << (tr->StagingTransferPending ? 1 : 0)
+				<< " related_read=" << (tr->RelatedRead != nullptr ? 1 : 0)
 				<< " phys_det=" << (tr->physicalAddressDetermined ? 1 : 0)
 				<< " bytes=" << tr->dataAndMetadataSizeInByte;
 			if (!die_owner.empty()) {
@@ -640,7 +641,16 @@ namespace SSD_Components
 
 		if (transaction->type == Transaction_Type::READ) {
 			if (static_cast<NVMTransactionFlashRD*>(transaction)->RelatedWrite != nullptr) {
-				static_cast<NVMTransactionFlashRD*>(transaction)->RelatedWrite->RelatedRead = nullptr;
+				NVMTransactionFlashWR* related_write =
+					static_cast<NVMTransactionFlashRD*>(transaction)->RelatedWrite;
+				related_write->RelatedRead = nullptr;
+				/* The write may already sit in a TSU queue on a different
+				 * channel than this update read. Clearing RelatedRead makes
+				 * it ready, but Schedule() is a no-op with an empty receive
+				 * list and the channel-idle handler only walks the read's
+				 * own channel. Without an explicit retry the write can sit
+				 * forever once the device goes idle. */
+				static_cast<FTL*>(self->nvm_firmware)->TSU->RetryPendingTransactions();
 				return;
 			}
 			switch (self->caching_mode_per_input_stream[transaction->Stream_id])

@@ -54,11 +54,12 @@ def run_one(gen: Path, only: str, ts_ne: float, ts_ec: float) -> dict:
         "7200",
     ]
     print(" ".join(cmd), flush=True)
-    rc = subprocess.call(cmd)
+    suite_rc = subprocess.call(cmd)
     run_dir = None
     manifest = gen / "phase1_manifest.json"
     busy = None
     serviced = None
+    rc = suite_rc
     if manifest.is_file():
         data = json.loads(manifest.read_text())
         for row in data.get("runs", []):
@@ -67,6 +68,9 @@ def run_one(gen: Path, only: str, ts_ne: float, ts_ec: float) -> dict:
                 run_dir = Path(row["run_dir"])
                 serviced = row.get("serviced")
                 busy = parse_chip_busy_pct(run_dir / "workload_scenario_1.xml")
+                # --only merges earlier rows; suite exit code is not this run.
+                if row.get("returncode") is not None:
+                    rc = int(row["returncode"])
     return {
         "only": only,
         "returncode": rc,
