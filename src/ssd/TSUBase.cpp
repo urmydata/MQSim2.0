@@ -229,25 +229,33 @@ namespace SSD_Components
 		indexQueue(sourceQueue1);
 		indexQueue(sourceQueue2);
 
+		const bool dieSkip = DeviceParameterSet::Enable_Die_Skip_Issue;
 		flash_die_ID_type startDie = 0;
-		bool haveReadyStartDie = false;
-		auto considerReadyStart = [&](Flash_Transaction_Queue* q) {
-			if (q == nullptr || haveReadyStartDie) {
-				return;
-			}
-			for (NVMTransactionFlash* tr : *q) {
-				if (!transactionIsReady(tr)) {
-					continue;
+		if (!dieSkip) {
+			/* Stock 3b84152: the queue-front die, even if that transaction is not ready. */
+			startDie = (sourceQueue1 != nullptr && sourceQueue1->size() > 0)
+				? sourceQueue1->front()->address.DieID
+				: sourceQueue2->front()->address.DieID;
+		} else {
+			bool haveReadyStartDie = false;
+			auto considerReadyStart = [&](Flash_Transaction_Queue* q) {
+				if (q == nullptr || haveReadyStartDie) {
+					return;
 				}
-				startDie = tr->address.DieID;
-				haveReadyStartDie = true;
-				return;
+				for (NVMTransactionFlash* tr : *q) {
+					if (!transactionIsReady(tr)) {
+						continue;
+					}
+					startDie = tr->address.DieID;
+					haveReadyStartDie = true;
+					return;
+				}
+			};
+			considerReadyStart(sourceQueue1);
+			considerReadyStart(sourceQueue2);
+			if (!haveReadyStartDie) {
+				return false;
 			}
-		};
-		considerReadyStart(sourceQueue1);
-		considerReadyStart(sourceQueue2);
-		if (!haveReadyStartDie) {
-			return false;
 		}
 
 		if (transactionType == Transaction_Type::READ && batch_straggler_enabled_) {
@@ -262,8 +270,8 @@ namespace SSD_Components
 		{
 			flash_die_ID_type tryDie = static_cast<flash_die_ID_type>((startDie + i) % die_no_per_chip);
 			const ChipDieKey tryKey{targetChannel, targetChipID, tryDie};
-			const bool dieFree = _NVMController->IsDieAvailable(chip, tryDie);
-			if (!dieFree) {
+			const bool dieFree = !dieSkip || _NVMController->IsDieAvailable(chip, tryDie);
+			if (dieSkip && !dieFree) {
 				if (transactionType == Transaction_Type::WRITE && !suspensionRequired) {
 					continue;
 				}
@@ -312,7 +320,7 @@ namespace SSD_Components
 				{
 					if (!(planeVector & (1u << tr->address.PlaneID)))
 					{
-						tr->suspendRequired = suspensionRequired && !dieFree;
+						tr->suspendRequired = dieSkip ? (suspensionRequired && !dieFree) : suspensionRequired;
 						planeVector |= 1u << tr->address.PlaneID;
 						dispatch_slots.push_back(tr);
 						DEBUG(issueCntr++ << ": " << Simulator->Time() << " Issueing Transaction - Type:" << TRTOSTR(tr) << ", PPA:" << tr->PPA << ", LPA:" << tr->LPA << ", Channel: " << tr->address.ChannelID << ", Chip: " << tr->address.ChipID);

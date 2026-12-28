@@ -59,7 +59,8 @@
 			<Enable_Deferred_TRIM>{{ENABLE_DEFERRED_TRIM}}</Enable_Deferred_TRIM>
 			<Enable_Proactive_ZeroCopy_Erase>{{ENABLE_PROACTIVE_ZEROCOPY_ERASE}}</Enable_Proactive_ZeroCopy_Erase>
 			<Enable_Batch_Straggler_TSU>{{ENABLE_BATCH_STRAGGLER_TSU}}</Enable_Batch_Straggler_TSU>
-			<Enable_Lazy_FDP_Write_Frontiers>true</Enable_Lazy_FDP_Write_Frontiers>
+			<Enable_Die_Skip_Issue>false</Enable_Die_Skip_Issue>
+			<Enable_Lazy_FDP_Write_Frontiers>false</Enable_Lazy_FDP_Write_Frontiers>
 			<Straggler_Completion_Ratio>0.85</Straggler_Completion_Ratio>
 			<Straggler_Remaining_Pages>2</Straggler_Remaining_Pages>
 			<Straggler_Max_Suspend_Count>2</Straggler_Max_Suspend_Count>

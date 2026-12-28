@@ -198,6 +198,9 @@ public:
 	static bool Enable_Deferred_TRIM;
 	static bool Enable_Proactive_ZeroCopy_Erase;
 	static bool Enable_Batch_Straggler_TSU;
+	/* Off matches stock 3b84152 issueCommandToChip: start at the queue-front
+	 * die and do not skip a die that is not free. On keeps the later die-skip. */
+	static bool Enable_Die_Skip_Issue;
 	static double Straggler_Completion_Ratio;
 	static unsigned int Straggler_Remaining_Pages;
 	static unsigned int Straggler_Max_Suspend_Count;
