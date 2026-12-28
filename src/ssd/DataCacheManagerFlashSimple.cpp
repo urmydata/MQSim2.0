@@ -235,6 +235,9 @@ namespace SSD_Components
 		if (user_request->type != UserRequestType::WRITE) {
 			return false;
 		}
+		if (!DeviceParameterSet::Enable_Bimodal_Placement) {
+			return false;
+		}
 		if (user_request->kvSizeClass == KvSizeClass::CSA) {
 			return false;
 		}
