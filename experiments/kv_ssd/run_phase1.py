@@ -366,6 +366,7 @@ def run_one(
     run_env = os.environ.copy()
     run_env["MQSIM_PHASE1_RESULTS_MD"] = str(PKG_ROOT / "PHASE1_RESULTS.md")
     run_env["MQSIM_KV_STAGE_LOG"] = str((run_dir / "kv_stages.csv").resolve())
+    run_env["MQSIM_ADMISSION_STATS"] = str((run_dir / "admission_stats.txt").resolve())
     proc = subprocess.run(
         [str(mqsim), "-i", "ssdconfig.xml", "-w", "workload.xml"],
         cwd=run_dir,

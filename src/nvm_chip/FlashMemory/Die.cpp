@@ -8,7 +8,8 @@ namespace NVM
 			Plane_no(PlanesNoPerDie),
 			Status(DieStatus::IDLE), CommandFinishEvent(nullptr), Expected_finish_time(INVALID_TIME), RemainingSuspendedExecTime(INVALID_TIME),
 			CurrentCMD(nullptr), SuspendedCMD(nullptr), Suspended(false),
-			STAT_TotalProgramTime(0), STAT_TotalReadTime(0), STAT_TotalEraseTime(0), STAT_TotalXferTime(0)
+			STAT_TotalProgramTime(0), STAT_TotalReadTime(0), STAT_TotalEraseTime(0), STAT_TotalXferTime(0),
+			STAT_BusyStart(INVALID_TIME), STAT_BusyAccum(0)
 		{
 			Planes = new Plane*[PlanesNoPerDie];
 			for (unsigned int i = 0; i < PlanesNoPerDie; i++) {

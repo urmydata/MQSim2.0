@@ -89,6 +89,9 @@ class RunMetrics:
     flow_generated: int | None = None
     flow_serviced: int | None = None
     chip_busy_pct: float | None = None
+    die_busy_pct: float | None = None
+    host_admit_p50_ns: float | None = None
+    host_admit_p99_ns: float | None = None
     bw_achieved_ratio: float | None = None
     trim_request_count: int = 0
 
@@ -207,23 +210,55 @@ def count_trim_requests(req_files: list[Path]) -> int:
     return n
 
 
-def parse_chip_busy_pct(result_xml: Path) -> float | None:
-    """Mean chip-busy percent from FlashChip Fraction_of_Time_Idle.
+def parse_admission_stats(run_dir: Path) -> dict[str, float]:
+    """Read the observational admission sidecar written when MQSIM_ADMISSION_STATS is set.
 
-    Fraction_of_Time_in_Execution can exceed 1 because MQSim accumulates
-    per-interval execution without capping at wall time. Idle is the
-    chip-level residual and is the occupancy metric used for the sweep.
+    mean_chip_busy_pct is the fraction of simulation time during which at least
+    one die on the chip is executing. Fraction_of_Time_Idle is channel idle and
+    stays near 100% even when dies are busy, so it is not used as chip busy.
     """
-    if not result_xml.is_file():
-        return None
-    text = result_xml.read_text(errors="replace")
-    idle_fracs = [float(x) for x in re.findall(r'Fraction_of_Time_Idle="([0-9.eE+-]+)"', text)]
-    if not idle_fracs:
-        return None
-    busy = []
-    for idle in idle_fracs:
-        busy.append(max(0.0, min(1.0, 1.0 - idle)) * 100.0)
-    return sum(busy) / len(busy)
+    path = run_dir / "admission_stats.txt"
+    out: dict[str, float] = {}
+    if not path.is_file():
+        return out
+    for line in path.read_text(errors="replace").splitlines():
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        try:
+            out[key.strip()] = float(val.strip())
+        except ValueError:
+            continue
+    return out
+
+
+def parse_chip_busy_pct(result_xml: Path) -> float | None:
+    """Mean chip-busy percent from the die-occupancy sidecar, if present."""
+    stats = parse_admission_stats(result_xml.parent)
+    if "mean_chip_busy_pct" in stats:
+        return stats["mean_chip_busy_pct"]
+    return None
+
+
+def host_admit_percentiles_ns(run_dir: Path) -> tuple[float | None, float | None]:
+    """host_admit = NVMe initiation (kv_stages arrival_ns) minus host Arrival_time."""
+    stage_path = run_dir / "kv_stages.csv"
+    req_files = list(run_dir.glob("*.kv_requests.csv"))
+    if not stage_path.is_file() or not req_files:
+        return None, None
+    admits: list[int] = []
+    with req_files[0].open() as rf, stage_path.open() as sf:
+        reqs = csv.DictReader(rf)
+        stgs = csv.DictReader(sf)
+        for req, stg in zip(reqs, stgs):
+            try:
+                admits.append(int(stg["arrival_ns"]) - int(req["arrival_ns"]))
+            except (KeyError, ValueError, TypeError):
+                continue
+    if not admits:
+        return None, None
+    admits.sort()
+    return percentile(admits, 50), percentile(admits, 99)
 
 
 def read_run_stamp(run_dir: Path) -> dict:
@@ -504,6 +539,9 @@ def analyze_run(run_dir: Path, *, suite: dict | None = None) -> RunMetrics | Non
     die_imb = parse_die_gc_imbalance(result_xml)
     mapped_pct = parse_mapped_frac(run_dir / "mqsim_stdout.txt")
     chip_busy = parse_chip_busy_pct(result_xml)
+    admit_stats = parse_admission_stats(run_dir)
+    die_busy = admit_stats.get("mean_die_busy_pct")
+    host_admit_p50, host_admit_p99 = host_admit_percentiles_ns(run_dir)
     trim_n = count_trim_requests(req_files)
 
     achieved = indep_bw if indep_bw is not None else bw
@@ -592,6 +630,9 @@ def analyze_run(run_dir: Path, *, suite: dict | None = None) -> RunMetrics | Non
         flow_generated=flow_gen,
         flow_serviced=flow_svc,
         chip_busy_pct=chip_busy,
+        die_busy_pct=die_busy,
+        host_admit_p50_ns=host_admit_p50,
+        host_admit_p99_ns=host_admit_p99,
         bw_achieved_ratio=bw_ratio,
         trim_request_count=trim_n,
     )
@@ -886,9 +927,10 @@ def main() -> int:
         lines.append(
             "| Tag | commit | stamp | run_tag | max_req | gen/svc | N_batches | "
             "batch p99 | batch p99.9 | EC k-of-(k+1) p99 | Read BW | achieved/offered | "
-            "WAF | GC programs | Deferred_Trim enq/applied | suspends | chip busy % |"
+            "WAF | GC programs | Deferred_Trim enq/applied | suspends | chip busy % | "
+            "die busy % | host_admit p99 |"
         )
-        lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for m in sorted(metrics, key=lambda x: (x.regime, ABLATION_ORDER.index(x.ablation) if x.ablation in ABLATION_ORDER else 99)):
             gs = (
                 f"{m.flow_generated}/{m.flow_serviced}"
@@ -896,6 +938,8 @@ def main() -> int:
                 else "—"
             )
             busy = f"{m.chip_busy_pct:.1f}" if m.chip_busy_pct is not None else "—"
+            die_busy_s = f"{m.die_busy_pct:.1f}" if m.die_busy_pct is not None else "—"
+            admit_s = fmt_ns(m.host_admit_p99_ns) if m.host_admit_p99_ns is not None else "—"
             ratio = f"{m.bw_achieved_ratio:.3f}" if m.bw_achieved_ratio is not None else "—"
             stamp_h = ""
             run_d = manifest_dirs.get(m.tag)
@@ -915,7 +959,7 @@ def main() -> int:
                 f"| {m.tag} | {m.stamp_commit[:12]} | {stamp_h} | {m.stamp_run_tag} | "
                 f"{m.stamp_max_requests} | {gs} | {m.batch_n} | {fmt_ns(m.batch_p99_ns)} | "
                 f"{fmt_ns(m.batch_p999_ns)} | {ec_s} | {bw_s} | {ratio} | {waf_s} | {gc_s} | "
-                f"{trim_s} | {sus_s} | {busy} |"
+                f"{trim_s} | {sus_s} | {busy} | {die_busy_s} | {admit_s} |"
             )
         lines.append("")
 

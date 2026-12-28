@@ -234,6 +234,11 @@ namespace NVM
 			unsigned long STAT_readCount, STAT_progamCount, STAT_eraseCount;
 			unsigned long STAT_totalSuspensionCount, STAT_totalResumeCount;
 			sim_time_type STAT_totalExecTime, STAT_totalXferTime, STAT_totalOverlappedXferExecTime;
+			sim_time_type STAT_chipBusyStart, STAT_chipBusyAccum;
+			bool busyStatsPublished;
+			void noteDieBecameBusy(Die* die);
+			void noteDieBecameIdle(Die* die);
+			void publishBusyStats();
 
 			void startCommandExecution(Flash_Command* command);
 			void finishCommandExecution(Flash_Command* command);

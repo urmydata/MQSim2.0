@@ -4,11 +4,11 @@
 Trace conversion uses t_ns = delta_ms * 1e6 / time_scale, so a larger time_scale
 compresses arrivals and raises offered load.
 
-On this 32-chip Phase-1 device the idle-based occupancy
-(1 - Fraction_of_Time_Idle) saturates well below 10% even when batch p99 exceeds
-1000 s. The three points below therefore span the default matrix load, a
-compressed mid load, and a compressed high load; each row records the measured
-chip-busy fraction rather than assuming the 10/40/70% targets were reached.
+Chip busy is mean die-occupancy chip busy from admission_stats.txt
+(mean_chip_busy_pct): the fraction of time at least one die on the chip is
+executing. The older 1 - Fraction_of_Time_Idle figure is channel idle and is
+not used. Sweep points are filled in after the admission-cap fix so the
+measured busy fractions land near 10%, 40%, and 70%.
 """
 from __future__ import annotations
 
@@ -19,7 +19,11 @@ from pathlib import Path
 
 PKG_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PKG_ROOT))
-from analyze_phase1 import parse_chip_busy_pct  # noqa: E402
+from analyze_phase1 import (  # noqa: E402
+    host_admit_percentiles_ns,
+    parse_admission_stats,
+    parse_chip_busy_pct,
+)
 
 # Measured on d0bb348 probes (ne_B0 / ec_B0):
 #   0.12 / 0.65  -> ~0.09% / ~0.15%
@@ -51,7 +55,7 @@ def run_one(gen: Path, only: str, ts_ne: float, ts_ec: float) -> dict:
         "--time-scale-ec",
         str(ts_ec),
         "--timeout",
-        "7200",
+        "14400",
     ]
     print(" ".join(cmd), flush=True)
     suite_rc = subprocess.call(cmd)
@@ -59,6 +63,9 @@ def run_one(gen: Path, only: str, ts_ne: float, ts_ec: float) -> dict:
     manifest = gen / "phase1_manifest.json"
     busy = None
     serviced = None
+    stats: dict = {}
+    admit_p50 = None
+    admit_p99 = None
     rc = suite_rc
     if manifest.is_file():
         data = json.loads(manifest.read_text())
@@ -68,6 +75,8 @@ def run_one(gen: Path, only: str, ts_ne: float, ts_ec: float) -> dict:
                 run_dir = Path(row["run_dir"])
                 serviced = row.get("serviced")
                 busy = parse_chip_busy_pct(run_dir / "workload_scenario_1.xml")
+                stats = parse_admission_stats(run_dir)
+                admit_p50, admit_p99 = host_admit_percentiles_ns(run_dir)
                 # --only merges earlier rows; suite exit code is not this run.
                 if row.get("returncode") is not None:
                     rc = int(row["returncode"])
@@ -77,6 +86,9 @@ def run_one(gen: Path, only: str, ts_ne: float, ts_ec: float) -> dict:
         "generated": str(gen),
         "run_dir": str(run_dir) if run_dir else None,
         "chip_busy_pct": busy,
+        "die_busy_pct": stats.get("mean_die_busy_pct") if run_dir else None,
+        "host_admit_p50_ns": admit_p50 if run_dir else None,
+        "host_admit_p99_ns": admit_p99 if run_dir else None,
         "serviced": serviced,
     }
 
@@ -103,20 +115,23 @@ def main() -> int:
     lines = [
         "# Phase-1 time_scale sweep",
         "",
-        "Chip busy % is the mean of `1 - Fraction_of_Time_Idle` across FlashChips.",
+        "Chip busy % is mean_chip_busy_pct from admission_stats.txt:",
+        "the fraction of simulation time during which at least one die on the chip is executing.",
         "Larger `time_scale` compresses trace arrivals (`t_ns = delta_ms * 1e6 / time_scale`).",
-        "On this 32-chip device the measured idle-based busy saturates below 2%;",
-        "the 10/40/70% targets were not reachable. Each row reports the measured fraction.",
+        "host_admit is NVMe initiation minus host arrival.",
         "",
-        "| Point | time_scale NE/EC | Config | rc | serviced | chip busy % |",
-        "|---|---|---|---:|---:|---:|",
+        "| Point | time_scale NE/EC | Config | rc | serviced | chip busy % | die busy % | host_admit p50 ms | host_admit p99 ms |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
         busy = f"{r['chip_busy_pct']:.3f}" if r["chip_busy_pct"] is not None else "—"
+        die = f"{r['die_busy_pct']:.3f}" if r.get("die_busy_pct") is not None else "—"
+        p50 = f"{r['host_admit_p50_ns']/1e6:.4f}" if r.get("host_admit_p50_ns") is not None else "—"
+        p99 = f"{r['host_admit_p99_ns']/1e6:.4f}" if r.get("host_admit_p99_ns") is not None else "—"
         svc = r["serviced"] if r["serviced"] is not None else "—"
         lines.append(
             f"| {r['label']} | {r['time_scale_ne']}/{r['time_scale_ec']} | "
-            f"{r['only']} | {r['returncode']} | {svc} | {busy} |"
+            f"{r['only']} | {r['returncode']} | {svc} | {busy} | {die} | {p50} | {p99} |"
         )
     out_md.write_text("\n".join(lines) + "\n")
     print(f"Wrote {out_json} and {out_md}")

@@ -6,6 +6,7 @@
 #include "../../sim/Engine.h"
 #include "../../storage_subsystem/StreamParameterSet.h"
 #include "../../communication/PCIeMessage.h"
+#include "../../ssd/AdmissionStats.h"
 
 namespace Host_Components
 {
@@ -1168,7 +1169,13 @@ IOFlowBase::IOFlowBase(
 				//If either of software or hardware queue is full
 				if (NVME_SQ_FULL(nvme_queue_pair, nvme_software_request_queue) || available_command_ids.size() == 0) {
 					waiting_requests.push_back(request);
+					AdmissionStats::NoteHostQueue(
+						(unsigned)nvme_software_request_queue.size(),
+						(unsigned)waiting_requests.size(), true);
 				} else {
+					AdmissionStats::NoteHostQueue(
+						(unsigned)nvme_software_request_queue.size() + 1,
+						(unsigned)waiting_requests.size(), false);
 					if (nvme_software_request_queue[*available_command_ids.begin()] != nullptr) {
 						PRINT_ERROR("Unexpteced situation in IOFlowBase! Overwriting an unhandled I/O request in the queue!")
 					} else {

@@ -13,6 +13,7 @@
 #include "NVMTransactionFlashWR.h"
 #include "ZoneManager.h"
 #include "DeviceParameterSet.h"
+#include "AdmissionStats.h"
 
 namespace SSD_Components
 {
@@ -79,8 +80,9 @@ inline void InputStreamManagerNVMe::SubmissionQueueTailPointerUpdate(stream_id_t
 	 * reflecting one unfetched command. */
 	((InputStreamNVMe *)input_streams[stream_id])->Submission_backlog++;
 
-	if (((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests < Queue_fetch_size
-		&& host_interface->CanAcceptMoreUserIO())
+	const bool window_full = ((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests >= Queue_fetch_size;
+	const bool cache_reject = !host_interface->CanAcceptMoreUserIO();
+	if (!window_full && !cache_reject)
 	{
 			host_interface->request_fetch_unit->FetchNextRequest(stream_id);
 			((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests++;
@@ -90,10 +92,18 @@ inline void InputStreamManagerNVMe::SubmissionQueueTailPointerUpdate(stream_id_t
 			{ //Circular queue implementation
 				((InputStreamNVMe *)input_streams[stream_id])->Submission_head = 0;
 			}
+			AdmissionStats::NoteDoorbell(
+				((InputStreamNVMe *)input_streams[stream_id])->Submission_backlog,
+				((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests,
+				PendingCount(), true, false, false);
 	}
 	else
 	{
 		AddPendingStream(stream_id);
+		AdmissionStats::NoteDoorbell(
+			((InputStreamNVMe *)input_streams[stream_id])->Submission_backlog,
+			((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests,
+			PendingCount(), false, window_full, cache_reject);
 	}
 }
 
@@ -218,6 +228,7 @@ inline void InputStreamManagerNVMe::HandleServicedRequest(UserRequest *request)
 	unsigned int in_flight_before_completion = stream->InProgressRequests;
 	((InputStreamNVMe *)input_streams[request->streamId])->Waiting_user_requests.remove(request);
 	stream->InProgressRequests--;
+	AdmissionStats::NoteCompletion(stream->Submission_backlog, PendingCount());
 
 	DEBUG("** Host Interface: Request #" << request->ID << " from stream #" << request->streamId << " is finished")
 
@@ -586,6 +597,11 @@ bool InputStreamManagerNVMe::HasPendingStream()
 	return pendingHostRequests_.size() > 0;
 }
 
+unsigned int InputStreamManagerNVMe::PendingCount() const
+{
+	return (unsigned int)pendingHostRequests_.size();
+}
+
 void InputStreamManagerNVMe::AddPendingStream(stream_id_type streamId)
 {
 	pendingHostRequests_.push(streamId);
@@ -943,8 +959,14 @@ void HostInterfaceNVMe::HandleFreeSlotAvailableInCache(stream_id_type streamId)
 void HostInterfaceNVMe::FetchPendingRequests(stream_id_type)
 {
 	InputStreamManagerNVMe* mgr = static_cast<InputStreamManagerNVMe*>(input_stream_manager);
-	if (!mgr->HasPendingStream())
+	if (!mgr->HasPendingStream()) {
+		unsigned backlog_sum = 0;
+		for (unsigned int i = 0; i < RegisteredStreamCount(); i++) {
+			backlog_sum += static_cast<InputStreamNVMe*>(input_stream_manager->GetInputStream(i))->Submission_backlog;
+		}
+		AdmissionStats::NotePendingFetch(false, backlog_sum == 0, false, false, false, backlog_sum, 0);
 		return;
+	}
 
 	stream_id_type stream_id = mgr->GetNextPendingStream();
 	InputStreamNVMe* stream = static_cast<InputStreamNVMe*>(input_stream_manager->GetInputStream(stream_id));
@@ -967,8 +989,14 @@ void HostInterfaceNVMe::FetchPendingRequests(stream_id_type)
 		if (stream->Submission_head == stream->Submission_queue_size) {
 			stream->Submission_head = 0;
 		}
+		AdmissionStats::NotePendingFetch(true, false, false, false, true,
+			stream->Submission_backlog, mgr->PendingCount());
 		return;
 	}
+	AdmissionStats::NotePendingFetch(true, stream->Submission_backlog == 0,
+		stream->InProgressRequests >= mgr->Queue_fetch_size,
+		!CanAcceptMoreUserIO(), false,
+		stream->Submission_backlog, mgr->PendingCount());
 
 
 	/*

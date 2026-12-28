@@ -11,6 +11,7 @@
 #include "AddressMappingUnitPageLevel.h"
 #include "DeviceParameterSet.h"
 #include "KvWorkloadHints.h"
+#include "AdmissionStats.h"
 #include <ostream>
 
 namespace SSD_Components
@@ -171,7 +172,9 @@ namespace SSD_Components
 			bool result = !any_turned_off_stream || writeStagingHasRoomForOnePage();
 			if (!result) {
 				wasUnderBackpressure = true;
+				AdmissionStats::NoteCacheReject();
 			}
+			AdmissionStats::NoteStaging(staging_sram_occupied_bytes + staging_dram_occupied_bytes);
 			return result;
 		}
 		unsigned int cache_occupied_slots = per_stream_cache[0]->GetOccupiedSlotCount();
@@ -192,8 +195,11 @@ namespace SSD_Components
 			result = false;
 		}
 
-		if (!result)
+		if (!result) {
 			wasUnderBackpressure = true;
+			AdmissionStats::NoteCacheReject();
+		}
+		AdmissionStats::NoteStaging(staging_sram_occupied_bytes + staging_dram_occupied_bytes);
 
 		return result;
 	}
@@ -459,6 +465,7 @@ namespace SSD_Components
 						sram_bytes_total += bytes;
 						sram_transactions->push_back(tr);
 					}
+					AdmissionStats::NoteStaging(staging_sram_occupied_bytes + staging_dram_occupied_bytes);
 					dispatch_now.push_back(*it);
 					it = user_request->transactionList.erase(it);
 				}

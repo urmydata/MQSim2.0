@@ -1,6 +1,7 @@
 #include "../../sim/Sim_Defs.h"
 #include "../../sim/Engine.h"
 #include "FlashChip.h"
+#include "../../ssd/AdmissionStats.h"
 
 
 namespace NVM
@@ -34,7 +35,9 @@ namespace NVM
 			lastTransferStart(INVALID_TIME), executionStartTime(INVALID_TIME), expectedFinishTime(INVALID_TIME),
 			STAT_readCount(0), STAT_progamCount(0), STAT_eraseCount(0),
 			STAT_totalSuspensionCount(0), STAT_totalResumeCount(0),
-			STAT_totalExecTime(0), STAT_totalXferTime(0), STAT_totalOverlappedXferExecTime(0)
+			STAT_totalExecTime(0), STAT_totalXferTime(0), STAT_totalOverlappedXferExecTime(0),
+			STAT_chipBusyStart(INVALID_TIME), STAT_chipBusyAccum(0),
+			busyStatsPublished(false)
 		{
 			int bits_per_cell = static_cast<int>(flash_technology);
 			_readLatency = new sim_time_type[bits_per_cell];
@@ -56,12 +59,58 @@ namespace NVM
 
 		FlashChip::~FlashChip()
 		{
+			publishBusyStats();
 			for (unsigned int dieID = 0; dieID < die_no; dieID++) {
 				delete Dies[dieID];
 			}
 			delete[] Dies;
 			delete[] _readLatency;
 			delete[] _programLatency;
+		}
+
+		void FlashChip::noteDieBecameBusy(Die* die)
+		{
+			if (die->STAT_BusyStart == INVALID_TIME) {
+				die->STAT_BusyStart = Simulator->Time();
+			}
+			if (STAT_chipBusyStart == INVALID_TIME) {
+				STAT_chipBusyStart = Simulator->Time();
+			}
+		}
+
+		void FlashChip::noteDieBecameIdle(Die* die)
+		{
+			if (die->STAT_BusyStart != INVALID_TIME) {
+				die->STAT_BusyAccum += Simulator->Time() - die->STAT_BusyStart;
+				die->STAT_BusyStart = INVALID_TIME;
+			}
+			if (idleDieNo == die_no && STAT_chipBusyStart != INVALID_TIME) {
+				STAT_chipBusyAccum += Simulator->Time() - STAT_chipBusyStart;
+				STAT_chipBusyStart = INVALID_TIME;
+			}
+		}
+
+		void FlashChip::publishBusyStats()
+		{
+			if (busyStatsPublished || Simulator == nullptr) {
+				return;
+			}
+			busyStatsPublished = true;
+			sim_time_type die_sum = 0;
+			for (unsigned int dieID = 0; dieID < die_no; dieID++) {
+				Die* die = Dies[dieID];
+				sim_time_type busy = die->STAT_BusyAccum;
+				if (die->STAT_BusyStart != INVALID_TIME) {
+					busy += Simulator->Time() - die->STAT_BusyStart;
+				}
+				die_sum += busy;
+			}
+			sim_time_type chip_busy = STAT_chipBusyAccum;
+			if (STAT_chipBusyStart != INVALID_TIME) {
+				chip_busy += Simulator->Time() - STAT_chipBusyStart;
+			}
+			AdmissionStats::NoteDieBusyTotal(die_no, die_sum);
+			AdmissionStats::NoteChipBusyTotal(chip_busy);
 		}
 
 		void FlashChip::ConnectToChipReadySignal(ChipReadySignalHandlerType function, void* context)
@@ -159,6 +208,7 @@ namespace NVM
 			targetDie->CurrentCMD = command;
 			targetDie->Status = DieStatus::BUSY;
 			idleDieNo--;
+			noteDieBecameBusy(targetDie);
 
 			if (status == Internal_Status::IDLE) {
 				executionStartTime = Simulator->Time();
@@ -198,6 +248,7 @@ namespace NVM
 			targetDie->CurrentCMD = nullptr;
 			targetDie->Status = DieStatus::IDLE;
 			this->idleDieNo++;
+			noteDieBecameIdle(targetDie);
 			if (idleDieNo == die_no) {
 				this->status = Internal_Status::IDLE;
 				STAT_totalExecTime += Simulator->Time() - executionStartTime;
@@ -319,6 +370,7 @@ namespace NVM
 
 			targetDie->Status = DieStatus::IDLE;
 			this->idleDieNo++;
+			noteDieBecameIdle(targetDie);
 			if (this->idleDieNo == die_no) {
 				this->status = Internal_Status::IDLE;
 			}
@@ -348,6 +400,7 @@ namespace NVM
 
 			targetDie->Status = DieStatus::BUSY;
 			this->idleDieNo--;
+			noteDieBecameBusy(targetDie);
 			this->status = Internal_Status::BUSY;
 			executionStartTime = Simulator->Time();
 		}
@@ -364,6 +417,7 @@ namespace NVM
 
 		void FlashChip::ReportResultsInXML(std::string name_prefix, Utils::XmlWriter& xmlwriter)
 		{
+			publishBusyStats();
 			std::string tmp = name_prefix;
 			xmlwriter.WriteStartElementTag(tmp + ".FlashChips");
 

@@ -144,6 +144,7 @@ public:
 	uint16_t GetCompletionQueueDepth(stream_id_type stream_id);
 	IOFlowPriorityClass::Priority GetPriorityClass(stream_id_type stream_id);
 	bool HasPendingStream();
+	unsigned int PendingCount() const;
 	stream_id_type GetNextPendingStream();
 	void RemoveNextPendingStream();
 	void AddPendingStream(stream_id_type);

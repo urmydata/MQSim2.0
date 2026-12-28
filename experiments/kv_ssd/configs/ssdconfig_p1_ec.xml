@@ -20,7 +20,7 @@
 			<NVMeFDPEnabled>true</NVMeFDPEnabled>
 			<NVMeFDPMode>PERSISTENTLY_ISOLATED</NVMeFDPMode>
 			<IO_Queue_Depth>65535</IO_Queue_Depth>
-			<Queue_Fetch_Size>256</Queue_Fetch_Size>
+			<Queue_Fetch_Size>4096</Queue_Fetch_Size>
 			<Host_Interface_Request_Processing_Delay>2800</Host_Interface_Request_Processing_Delay>
 			<Caching_Mechanism>SIMPLE</Caching_Mechanism>
 			<Data_Cache_Sharing_Mode>SHARED</Data_Cache_Sharing_Mode>
@@ -65,6 +65,9 @@
 			<Straggler_Max_Suspend_Count>2</Straggler_Max_Suspend_Count>
 			<Straggler_Suspend_Threshold_ns>0</Straggler_Suspend_Threshold_ns>
 			<Straggler_Max_Consecutive_Promotions>8</Straggler_Max_Consecutive_Promotions>
+			<Write_Staging_SRAM_Capacity>1073741824</Write_Staging_SRAM_Capacity>
+			<Write_Staging_SRAM_Bandwidth_MBps>8000</Write_Staging_SRAM_Bandwidth_MBps>
+			<Write_Staging_DRAM_Capacity>0</Write_Staging_DRAM_Capacity>
 			<Flash_Channel_Count>16</Flash_Channel_Count>
 			<Flash_Channel_Width>1</Flash_Channel_Width>
 			<Channel_Transfer_Rate>1600</Channel_Transfer_Rate>
