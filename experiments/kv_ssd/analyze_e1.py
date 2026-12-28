@@ -53,6 +53,7 @@ def die_metrics(path: Path) -> dict:
     log, where host reads carry a nonzero request id.
     """
     pages: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    commands: dict[tuple[str, str, str, str], int] = defaultdict(int)
     if not path.is_file():
         return {}
     with path.open() as f:
@@ -62,6 +63,7 @@ def die_metrics(path: Path) -> dict:
             if row["request_id"] == "0":
                 continue
             pages[row["request_id"]].append((row["channel"], row["chip"], row["die"]))
+            commands[(row["time_ns"], row["channel"], row["chip"], row["die"])] += 1
     if not pages:
         return {"die_log_requests": 0}
     collided = 0
@@ -78,6 +80,7 @@ def die_metrics(path: Path) -> dict:
         "die_collision_request_frac": collided / len(pages),
         "mean_pages_per_request": page_n / len(pages),
         "mean_distinct_dies_per_request": die_n / len(pages),
+        "mean_planes_per_read_cmd": (sum(commands.values()) / len(commands)) if commands else None,
     }
 
 

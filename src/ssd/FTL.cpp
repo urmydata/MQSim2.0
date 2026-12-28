@@ -1460,7 +1460,8 @@ namespace SSD_Components
 			|| DeviceParameterSet::Enable_Batch_Straggler_TSU
 			|| DeviceParameterSet::Enable_Persistent_FDP
 			|| DeviceParameterSet::Enable_Deferred_TRIM
-			|| DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase;
+			|| DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase
+			|| DeviceParameterSet::Enable_Plane_Aligned_KV_Placement;
 		auto kv_attr = [&](const char* name, unsigned long v) -> bool {
 			if (!emit_kv_stats) {
 				return false;

@@ -86,6 +86,7 @@ bool DeviceParameterSet::Enable_Deferred_TRIM = false;
 bool DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase = false;
 bool DeviceParameterSet::Enable_Batch_Straggler_TSU = false;
 bool DeviceParameterSet::Enable_Die_Skip_Issue = false;
+bool DeviceParameterSet::Enable_Plane_Aligned_KV_Placement = false;
 double DeviceParameterSet::Straggler_Completion_Ratio = 0.85;
 unsigned int DeviceParameterSet::Straggler_Remaining_Pages = 2;
 unsigned int DeviceParameterSet::Straggler_Max_Suspend_Count = 2;
@@ -743,7 +744,8 @@ void DeviceParameterSet::DeserializeFromXml(rapidxml::xml_node<> *node)
 		"ZNS_Zone_Append_Size_Limit_KB",
 		"Enable_Lazy_FDP_Write_Frontiers", "Enable_Bimodal_Placement", "SWA_Size_Threshold_Bytes", "SWA_RUH_ID", "Bimodal_Load_Margin",
 		"Preconditioning_Layout_File", "Enable_Persistent_FDP", "Enable_Deferred_TRIM",
-		"Enable_Proactive_ZeroCopy_Erase", "Enable_Batch_Straggler_TSU", "Enable_Die_Skip_Issue", "Straggler_Completion_Ratio",
+		"Enable_Proactive_ZeroCopy_Erase", "Enable_Batch_Straggler_TSU", "Enable_Die_Skip_Issue",
+		"Enable_Plane_Aligned_KV_Placement", "Straggler_Completion_Ratio",
 		"Straggler_Remaining_Pages", "Straggler_Max_Suspend_Count", "Straggler_Suspend_Threshold_ns",
 		"Straggler_Max_Consecutive_Promotions"
 	};
@@ -884,6 +886,10 @@ void DeviceParameterSet::DeserializeFromXml(rapidxml::xml_node<> *node)
 				std::string val = param->value();
 				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
 				Enable_Die_Skip_Issue = (val != "FALSE" && val != "0");
+			} else if (strcmp(param->name(), "Enable_Plane_Aligned_KV_Placement") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				Enable_Plane_Aligned_KV_Placement = (val != "FALSE" && val != "0");
 			} else if (strcmp(param->name(), "Straggler_Completion_Ratio") == 0) {
 				Straggler_Completion_Ratio = std::stod(param->value());
 			} else if (strcmp(param->name(), "Straggler_Remaining_Pages") == 0) {

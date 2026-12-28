@@ -201,6 +201,9 @@ public:
 	/* Off matches stock 3b84152 issueCommandToChip: start at the queue-front
 	 * die and do not skip a die that is not free. On keeps the later die-skip. */
 	static bool Enable_Die_Skip_Issue;
+	/* I4a: place each KV block as 4-plane superpages, then round-robin dies.
+	 * Default off. Does not enable old I1 small-tier scatter. */
+	static bool Enable_Plane_Aligned_KV_Placement;
 	static double Straggler_Completion_Ratio;
 	static unsigned int Straggler_Remaining_Pages;
 	static unsigned int Straggler_Max_Suspend_Count;

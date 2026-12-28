@@ -270,6 +270,7 @@ namespace SSD_Components
 
 		std::unordered_map<uint16_t, std::map<LPA_type, page_status_type>> csa_by_ruh;
 		std::vector<SwaRow> swa_rows;
+		std::vector<SwaRow> i4a_rows;
 		std::unordered_set<LPA_type> seen_lp;
 		std::string line;
 		while (std::getline(in, line)) {
@@ -291,6 +292,20 @@ namespace SSD_Components
 				PRINT_ERROR("Layout LPA range inverted: " << line)
 			}
 			const std::string size_class = cols[2];
+			if (DeviceParameterSet::Enable_Plane_Aligned_KV_Placement) {
+				SwaRow row;
+				for (LPA_type lpa = start_lpa; lpa <= end_lpa; lpa++) {
+					if (!seen_lp.insert(lpa).second) {
+						PRINT_ERROR("Layout file assigns LPA " << lpa << " more than once: " << line)
+					}
+					lpa_union_out[lpa] = FULL_PROGRAMMED_PAGE;
+					row.lpas[lpa] = FULL_PROGRAMMED_PAGE;
+				}
+				if (!row.lpas.empty()) {
+					i4a_rows.push_back(std::move(row));
+				}
+				continue;
+			}
 			if (size_class == "SWA") {
 				SwaRow row;
 				for (LPA_type lpa = start_lpa; lpa <= end_lpa; lpa++) {
@@ -383,6 +398,12 @@ namespace SSD_Components
 			const FDPPlacementIdentifierType swa_placement(0, swa_ruh);
 			for (SwaRow& row : swa_rows) {
 				page_level->AllocateKvSwSuperpagePreconditioning(stream_id, row.lpas, swa_placement);
+			}
+		}
+		if (DeviceParameterSet::Enable_Plane_Aligned_KV_Placement && !i4a_rows.empty()) {
+			const FDPPlacementIdentifierType i4a_placement(0, 0);
+			for (SwaRow& row : i4a_rows) {
+				page_level->AllocateKvSwSuperpagePreconditioning(stream_id, row.lpas, i4a_placement);
 			}
 		}
 

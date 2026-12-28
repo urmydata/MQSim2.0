@@ -128,7 +128,8 @@ inline void InputStreamManagerNVMe::CompletionQueueHeadPointerUpdate(stream_id_t
 		UserRequest *request = stream->Completed_user_requests.front();
 		stream->Completed_user_requests.pop_front();
 		informHostRequestCompleted(stream_id, request);
-		if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement)
+		if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement
+				|| DeviceParameterSet::Enable_Plane_Aligned_KV_Placement)
 			&& host_interface->GetDataCacheManager() != nullptr) {
 			host_interface->GetDataCacheManager()->NotifyKvUserRequestCompleted(request);
 		}
@@ -263,7 +264,8 @@ void InputStreamManagerNVMe::CompleteRequestToHost(UserRequest *request)
 	}
 
 	informHostRequestCompleted(stream_id, request); //Completion queue is not full, so the device can DMA the completion queue entry to the host
-	if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement)
+	if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement
+			|| DeviceParameterSet::Enable_Plane_Aligned_KV_Placement)
 		&& host_interface->GetDataCacheManager() != nullptr) {
 		host_interface->GetDataCacheManager()->NotifyKvUserRequestCompleted(request);
 	}

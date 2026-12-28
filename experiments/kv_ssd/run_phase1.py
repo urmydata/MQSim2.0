@@ -317,6 +317,7 @@ def run_one(
         ssd_tpl,
         {
             "ENABLE_BIMODAL_PLACEMENT": bool_xml(ablation.bimodal),
+            "ENABLE_PLANE_ALIGNED_KV": bool_xml(False),
             "ENABLE_BATCH_STRAGGLER_TSU": bool_xml(ablation.batch_straggler),
             "ENABLE_DEFERRED_TRIM": bool_xml(ablation.idea3),
             "ENABLE_PROACTIVE_ZEROCOPY_ERASE": bool_xml(ablation.idea3),
