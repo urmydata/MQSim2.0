@@ -88,6 +88,24 @@ def summarize(run: Path) -> dict:
     if read_bw is None:
         read_bw = xml_num(text, "Bandwidth_Read")
     read_mbps = None if read_bw is None else read_bw / 1e6
+    write_bw = xml_num(text, "Bandwidth_Workload_Window_Write")
+    if write_bw is None:
+        write_bw = xml_num(text, "Bandwidth_Write")
+    write_mbps = None if write_bw is None else write_bw / 1e6
+    trim_n = 0
+    write_n = 0
+    read_n = 0
+    req_files = list(run.glob("*.requests.csv"))
+    if req_files:
+        with req_files[0].open() as f:
+            for row in csv.DictReader(f):
+                kind = row.get("type", "").upper()
+                if kind == "TRIM":
+                    trim_n += 1
+                elif kind == "WRITE":
+                    write_n += 1
+                elif kind == "READ":
+                    read_n += 1
     single = xml_num(text, "Issued_Single_Flash_Read_CMD") or 0
     multi = xml_num(text, "Issued_Flash_Multiplane_Read_CMD") or 0
     lats = sorted(request_latencies_ns(run))
@@ -104,9 +122,14 @@ def summarize(run: Path) -> dict:
         "serviced": stamp.get("serviced"),
         "mapped_pct": stamp.get("mapped_pct"),
         "read_MBps": read_mbps,
+        "write_MBps": write_mbps,
         "ceiling_MBps": CEILING_MBPS,
         "pct_of_ceiling": None if read_mbps is None else 100.0 * read_mbps / CEILING_MBPS,
         "read_iops": xml_num(text, "IOPS_Workload_Window_Read") or xml_num(text, "IOPS_Read"),
+        "write_iops": xml_num(text, "IOPS_Workload_Window_Write") or xml_num(text, "IOPS_Write"),
+        "logged_reads": read_n,
+        "logged_writes": write_n,
+        "logged_trims": trim_n,
         "user_read_pages": xml_num(text, "Issued_UserIO_Flash_Read_Transaction"),
         "user_programs": xml_num(text, "Issued_UserIO_Flash_Program_Transaction"),
         "gc_programs": xml_num(text, "Issued_GC_Flash_Program_Transaction"),
