@@ -13,6 +13,7 @@
 #include "../utils/HelperFunctions.h"
 #include "AddressMappingUnitPageLevel.h"
 #include "DeviceParameterSet.h"
+#include "FlashBlockManagerFDP.h"
 #include "GCAndWLUnitBase.h"
 
 namespace SSD_Components
@@ -363,6 +364,34 @@ namespace SSD_Components
 				<< " LPAs) exceeds preconditioning target (" << target_logical_pages
 				<< "). Lower watermark_frac in run_phase1.py.")
 		}
+		/* Layout pages are placed before the steady-state filler. The filler
+		 * allocator reserves GC free blocks and caps its own consumption.
+		 * CSA and SWA placement do not, so placing them after the filler
+		 * consumed the reserve and, at the stock GC threshold, emptied the
+		 * EC plane pool. Placing the layout first lets the filler leave the
+		 * reserve after every layout page is already mapped. */
+		for (const auto& [ruh, lpa_set] : csa_by_ruh) {
+			if (lpa_set.empty()) {
+				continue;
+			}
+			std::map<LPA_type, page_status_type> lpa_list(lpa_set);
+			const FDPPlacementIdentifierType ruh_placement(0, ruh);
+			page_level->AllocateKvCsaPagesPreconditioning(stream_id, lpa_list, ruh_placement);
+		}
+
+		if (DeviceParameterSet::Enable_Bimodal_Placement && !swa_rows.empty()) {
+			const FDPPlacementIdentifierType swa_placement(0, swa_ruh);
+			for (SwaRow& row : swa_rows) {
+				page_level->AllocateKvSwSuperpagePreconditioning(stream_id, row.lpas, swa_placement);
+			}
+		}
+
+		auto* fdp_mgr = dynamic_cast<FlashBlockManagerFDP*>(block_manager);
+		if (fdp_mgr == nullptr) {
+			PRINT_ERROR("KV layout preconditioning requires FlashBlockManagerFDP")
+		}
+		fdp_mgr->SealOpenDataFrontiersPreconditioning();
+
 		const LPA_type filler_target = target_logical_pages > layout_lp_count
 			? target_logical_pages - layout_lp_count
 			: 0;
@@ -391,22 +420,6 @@ namespace SSD_Components
 			}
 			if (!filler_lpas.empty()) {
 				seed_filler_block_garbage(page_level, stream_id, filler_lpas, preconditioning_seed);
-			}
-		}
-
-		for (const auto& [ruh, lpa_set] : csa_by_ruh) {
-			if (lpa_set.empty()) {
-				continue;
-			}
-			std::map<LPA_type, page_status_type> lpa_list(lpa_set);
-			const FDPPlacementIdentifierType ruh_placement(0, ruh);
-			page_level->AllocateKvCsaPagesPreconditioning(stream_id, lpa_list, ruh_placement);
-		}
-
-		if (DeviceParameterSet::Enable_Bimodal_Placement && !swa_rows.empty()) {
-			const FDPPlacementIdentifierType swa_placement(0, swa_ruh);
-			for (SwaRow& row : swa_rows) {
-				page_level->AllocateKvSwSuperpagePreconditioning(stream_id, row.lpas, swa_placement);
 			}
 		}
 

@@ -350,6 +350,40 @@ namespace SSD_Components
         plane_record->checkBookkeepingCorrectness(page_address);
     }
 
+    void FlashBlockManagerFDP::SealOpenDataFrontiersPreconditioning()
+    {
+        for (unsigned int channelID = 0; channelID < channelCount; channelID++) {
+            for (unsigned int chipID = 0; chipID < chipsPerChannel; chipID++) {
+                for (unsigned int dieID = 0; dieID < diesPerChip; dieID++) {
+                    for (unsigned int planeID = 0; planeID < planesPerDie; planeID++) {
+                        PlaneBookKeepingType* plane_record = &plane_manager[channelID][chipID][dieID][planeID];
+                        for (unsigned int id = 0; id < plane_record->AllocationGroupCount; id++) {
+                            BlockPoolSlotType* frontier = plane_record->Data_wf[id];
+                            if (frontier == nullptr || frontier->Current_page_write_index == 0) {
+                                continue;
+                            }
+                            NVM::FlashMemory::PhysicalPageAddress target;
+                            target.ChannelID = static_cast<flash_channel_ID_type>(channelID);
+                            target.ChipID = static_cast<flash_chip_ID_type>(chipID);
+                            target.DieID = static_cast<flash_die_ID_type>(dieID);
+                            target.PlaneID = static_cast<flash_plane_ID_type>(planeID);
+                            target.BlockID = frontier->BlockID;
+                            while (frontier->Current_page_write_index < pagesPerBlock) {
+                                target.PageID = frontier->Current_page_write_index++;
+                                InvalidatePageInPreconditioning(target);
+                            }
+                            plane_record->Data_wf[id] = plane_record->getAFreeBlock(false);
+                            plane_record->Data_wf[id]->Stream_id = frontier->Stream_id;
+                            plane_record->Data_wf[id]->reclaimGroupId = frontier->reclaimGroupId;
+                            plane_record->Data_wf[id]->reclaimUnitId = frontier->reclaimUnitId;
+                            plane_record->checkBookkeepingCorrectness(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     NVM::FlashMemory::PhysicalPageAddress FlashBlockManagerFDP::InvalidateDataFrontierPageForSwaPadding(
         stream_id_type streamId,
         uint16_t ruh,

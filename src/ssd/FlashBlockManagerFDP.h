@@ -89,6 +89,9 @@ namespace SSD_Components
             stream_id_type streamId,
             NVM::FlashMemory::PhysicalPageAddress& page_address,
             const FDPPlacementIdentifierType& placement);
+        /* Close every partially programmed data frontier so a later
+         * whole-block preconditioning allocation sees an erased frontier. */
+        void SealOpenDataFrontiersPreconditioning();
     private:
         uint16_t NRG_ = 1; //Number of Reclaim Groups used for FDP
         uint16_t NRUH_ = FDPPlacementIdentifierType::HANDLE_COUNT; //Number of Reclaim Unit Handles used for FDP
