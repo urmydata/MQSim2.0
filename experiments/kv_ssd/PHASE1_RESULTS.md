@@ -1,224 +1,145 @@
 # Phase 1 results (KV SSD / toolagent slice)
 
-Factorial ablations (Ideas 1–3): `B0`, `I1`, `I2`, `I3`, `I1+I2`, `I1+I3`, `I2+I3`, `I1+I2+I3` (`full`), × P1-NE and P1-EC (toolagent[:3000], shard 0).
+This file reports the 40% chip-busy matrix on commit `b0564176e7eb8eb646a4dd62c013148e2c700cb0`, trace stamp `24e0462f5773`, run tag `release`, max_requests=3000, Relay_Count=2. time_scale is NE 2.5 and EC 8.0. Every ablation uses `Write_Staging_SRAM_Capacity=1073741824` (1 GiB) and `Queue_Fetch_Size=4096`.
 
-Warm-up: **all ablations** share `preconditioning_layout.txt` + stage-2 deterministic background filler to ~95% logical occupancy; P1 uses 256-plane shrunk geometry, lazy FDP write frontiers, PROGRAM_ERASE suspend, and One-Shot programming off. Trace engine stamps invalidate smoke vs release runs.
+1 GiB is the ~1 GB DRAM per TB controller budget, which implies a ~1 TB class device. The P1 NE geometry is 64 GiB and the P1 EC geometry is 30 GiB.
 
-Metrics are from MQSim batch CSVs (`kv_batches.csv`) and per-request READ latencies. EC regime adds Monte Carlo k-of-(k+1) synthesis (k=10, 2000 reps, i.i.d. shard-0 READ distribution, RNG seed `phase1-ec:<tag>`).
+The earlier matrix on `2dfc34b` is not the current latency result. That matrix was rejected because the tail was host admission.
+
+Outputs: `/tmp/matrix_40pct/runs/b0564176e7eb/release/24e0462f5773/`.
 
 ## Batch latency definition
 
-A KV batch is the set of sidecar-tagged shard operations that share one Mooncake request id (`batchId != 0`). Writes and TRIMs are emitted with `batchId = 0` and are not batch members. For a completed batch (`complete == 1`):
+A KV batch is the set of sidecar-tagged shard operations that share one Mooncake request id (`batchId != 0`). For a completed batch:
 
-- **start** = `first_arrival_ns` = minimum host `Arrival_time` of any request in that batch
-- **end** = `last_completion_ns` = host completion time of the last request of that batch
-- **batch_latency_ns** = end − start
+- start = minimum host arrival of any request in that batch
+- end = host completion of the last request of that batch
+- batch latency = end − start
 
-Batch p99 / p99.9 are percentiles of those completed-batch latencies. The harness guard `batch p99 < 5 s` uses this definition and is applied only after the definition above.
+host_admit is NVMe initiation minus host arrival. Chip busy is `mean_chip_busy_pct`. Die busy is `mean_die_busy_pct`. The harness guard `batch p99 < 5 s` is unchanged.
 
-Read bandwidth guard: achieved/offered read BW ≥ 0.95. Achieved BW is `sum(READ bytes) / (max READ completion − min READ arrival)` from the request CSV. Offered BW is shard-read bytes from `batch_meta.csv` over the first-to-last batch arrival span.
+Stage columns: host_admit is outside the stage CSV. In the stage CSV, `arrival_ns` is NVMe initiation. pre_nand = `nand_issue_ns − ftl_arrive_ns`. NAND = `nand_complete_ns − nand_issue_ns`. `nand_issue_ns` is the first user-read page issue of that request. `nand_complete_ns` is the last user-read page completion. Writes leave both NAND timestamps at 0.
 
-## Verification checklist
+## 40% matrix
 
-| Check | Status |
-|---|---|
-| Zero dropped / quiescent-lost requests (all runs) | PASS |
-| Zero negative latencies in request CSVs | same |
-| B0 = all KV XML flags OFF (see `ssdconfig.xml` per run) | manual |
-| B0 byte-exact parity vs `3b84152` | **PASS** |
-| ASAN/UBSAN smoke | **PASS** |
-| Manifest suite | `2dfc34bbe8cc` / `release` / max_req=3000 / stamp=b5ffc2826431` |
-| All 16 MQSim runs (`phase1_manifest.json`) | **PASS** (16/16, integrity ok) |
+| Tag | gen/svc | chip busy % | die busy % | host_admit p50 | host_admit p99 | batch p99 | batch p99.9 | EC k-of-(k+1) p99 | WAF | cache_reject | staging peak | max_backlog |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ne_B0 | 157690/157690 | 40.099 | 20.070 | 0.0037 ms | 0.0144 ms | 13202.682 ms | 15421.172 ms | — | 1.686 | 0 | 939357184 | 0 |
+| ne_I1 | 157690/157690 | 54.748 | 27.403 | 0.0043 ms | 9600.0043 ms | 12732.243 ms | 17074.850 ms | — | 2.086 | 399213 | 1073741824 | 3834 |
+| ne_I2 | 157690/157690 | 40.165 | 20.103 | 0.0037 ms | 0.0144 ms | 8239.741 ms | 11104.266 ms | — | 1.686 | 0 | 1020892160 | 0 |
+| ne_I3 | 157690/157690 | 39.319 | 19.695 | 0.0037 ms | 0.0144 ms | 7487.609 ms | 9944.884 ms | — | 1.624 | 0 | 783209472 | 0 |
+| ne_I1_I2 | 157690/157690 | 55.035 | 27.547 | 0.0044 ms | 9485.1900 ms | 11734.175 ms | 14041.664 ms | — | 2.089 | 466178 | 1073741824 | 3455 |
+| ne_I1_I3 | 157690/157690 | 42.843 | 21.473 | 0.0037 ms | 0.0144 ms | 2357.344 ms | 3149.148 ms | — | 1.636 | 0 | 880038912 | 0 |
+| ne_I2_I3 | 157690/157690 | 38.947 | 19.509 | 0.0037 ms | 0.0144 ms | 4597.477 ms | 9144.804 ms | — | 1.623 | 0 | 836288512 | 0 |
+| ne_full | 157690/157690 | 42.592 | 21.346 | 0.0037 ms | 0.0144 ms | 988.386 ms | 3160.666 ms | — | 1.618 | 0 | 753705472 | 0 |
+| ec_B0 | 241650/241650 | 40.276 | 20.184 | 0.0052 ms | 0.0197 ms | 5736.359 ms | 6282.561 ms | 6118.544 ms | 2.507 | 0 | 427911168 | 0 |
+| ec_I1 | 241650/241650 | 42.304 | 21.209 | 0.0052 ms | 0.0197 ms | 7656.766 ms | 8687.303 ms | 8222.461 ms | 2.658 | 0 | 530642944 | 0 |
+| ec_I2 | 241650/241650 | 40.041 | 20.068 | 0.0052 ms | 0.0197 ms | 5484.558 ms | 5671.862 ms | 5635.064 ms | 2.504 | 0 | 426344448 | 0 |
+| ec_I3 | 241650/241650 | 44.005 | 22.064 | 0.0052 ms | 0.0197 ms | 5890.318 ms | 6264.860 ms | 6258.267 ms | 2.721 | 0 | 427911168 | 0 |
+| ec_I1_I2 | 241650/241650 | 42.028 | 21.073 | 0.0052 ms | 0.0197 ms | 7016.524 ms | 8179.404 ms | 8140.056 ms | 2.630 | 0 | 548640768 | 0 |
+| ec_I1_I3 | 241650/241650 | 44.282 | 22.217 | 0.0052 ms | 0.0197 ms | 6789.369 ms | 7527.630 ms | 7107.062 ms | 2.696 | 0 | 530642944 | 0 |
+| ec_I2_I3 | 241650/241650 | 43.985 | 22.055 | 0.0052 ms | 0.0197 ms | 5288.469 ms | 5596.962 ms | 5596.356 ms | 2.721 | 0 | 426344448 | 0 |
+| ec_full | 241650/241650 | 44.187 | 22.169 | 0.0052 ms | 0.0197 ms | 6386.927 ms | 7067.042 ms | 6741.665 ms | 2.695 | 0 | 548640768 | 0 |
 
-## Run stamps (per row)
+Every run serviced every generated request. The 5 s batch-p99 guard fails for every row except ne_I1_I3, ne_I2_I3, and ne_full. ne_I2_I3 batch p99 is 4597.477 ms.
 
-| Tag | commit | stamp | run_tag | max_req | gen/svc | N_batches | batch p99 | batch p99.9 | EC k-of-(k+1) p99 | Read BW | achieved/offered | WAF | GC programs | Deferred_Trim enq/applied | suspends | chip busy % |
-|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| ec_B0 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 241650/241650 | 2754 | 1887.73 ms | 8151.02 ms | 7832.94 ms | 0.3 | 1.034 | 2.471 | 1013282 | 0/0 | 0 | 0.1 |
-| ec_I1 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 241650/241650 | 2754 | 7016.64 ms | 17784.36 ms | 17369.66 ms | 0.3 | 1.034 | 2.630 | 1122504 | 0/0 | 0 | 0.2 |
-| ec_I2 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 241650/241650 | 2754 | 1902.63 ms | 8038.11 ms | 7944.88 ms | 0.3 | 1.034 | 2.477 | 1017221 | 0/0 | 560 | 0.1 |
-| ec_I3 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 241650/241650 | 2754 | 2764.41 ms | 8150.59 ms | 8038.03 ms | 0.3 | 1.034 | 2.599 | 1101377 | 114/103 | 0 | 0.2 |
-| ec_I1_I2 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 241650/241650 | 2754 | 8439.24 ms | 19381.32 ms | 18746.45 ms | 0.3 | 1.034 | 2.614 | 1111638 | 0/0 | 542 | 0.2 |
-| ec_I1_I3 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 241650/241650 | 2754 | 7016.69 ms | 17784.36 ms | 17263.97 ms | 0.3 | 1.034 | 2.661 | 1144180 | 138/129 | 0 | 0.2 |
-| ec_I2_I3 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 241650/241650 | 2754 | 3093.25 ms | 7801.68 ms | 7632.65 ms | 0.3 | 1.034 | 2.596 | 1099551 | 128/113 | 475 | 0.2 |
-| ec_full | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 241650/241650 | 2754 | 8500.07 ms | 19461.64 ms | 18960.32 ms | 0.3 | 1.034 | 2.680 | 1157495 | 155/132 | 480 | 0.2 |
-| ne_B0 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 157690/157690 | 3702 | 9461.76 ms | 15072.43 ms | — | 0.2 | 1.085 | 1.696 | 3007881 | 0/0 | 0 | 0.1 |
-| ne_I1 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 157690/157690 | 3702 | 12148.00 ms | 19278.87 ms | — | 0.2 | 1.085 | 1.894 | 3863988 | 0/0 | 0 | 0.1 |
-| ne_I2 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 157690/157690 | 3702 | 9196.08 ms | 13617.25 ms | — | 0.2 | 1.085 | 1.704 | 3043639 | 0/0 | 665 | 0.1 |
-| ne_I3 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 157690/157690 | 3702 | 8297.08 ms | 13627.09 ms | — | 0.2 | 1.085 | 1.607 | 2621832 | 415/393 | 0 | 0.1 |
-| ne_I1_I2 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 157690/157690 | 3702 | 12505.23 ms | 20623.08 ms | — | 0.2 | 1.085 | 1.890 | 3847361 | 0/0 | 683 | 0.1 |
-| ne_I1_I3 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 157690/157690 | 3702 | 7901.29 ms | 11135.47 ms | — | 0.2 | 1.085 | 1.615 | 2656872 | 859/714 | 0 | 0.1 |
-| ne_I2_I3 | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 157690/157690 | 3702 | 8377.22 ms | 11393.98 ms | — | 0.2 | 1.085 | 1.606 | 2620121 | 392/358 | 575 | 0.1 |
-| ne_full | 2dfc34bbe8cc | b5ffc2826431 | release | 3000 | 157690/157690 | 3702 | 7263.19 ms | 10918.60 ms | — | 0.2 | 1.085 | 1.616 | 2660765 | 914/746 | 763 | 0.1 |
+Chris comparison of full against B0 at this load point only: NE batch p99 is 92.5% better and NE batch p99.9 is 79.5% better. EC k-of-(k+1) p99 is 10.2% worse. EC WAF rises 7.5%. Achieved/offered read bandwidth stays above 0.95 on both B0 and full, and full does not drop bandwidth versus B0. That is CONDITIONAL_PIVOT on these 40% numbers. The second load point, ASAN smoke on this binary, and B0 stock parity on this binary are still pending, so this is not the final Go/No-Go.
 
-## Regime `ne`
+## Anomalies and root causes
 
-| Ablation | Batch p50 | Batch p99 | Batch p99.9 | READ p99 | Read BW MB/s | N batches | WAF |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| B0 | 1.31 ms | 9461.76 ms | 15072.43 ms | 9438.14 ms | 0.2 | 3702 | 1.696 |
-| I1 | 7.46 ms | 12148.00 ms | 19278.87 ms | 12126.60 ms | 0.2 | 3702 | 1.894 |
-| I2 | 930.7 µs | 9196.08 ms | 13617.25 ms | 9195.75 ms | 0.2 | 3702 | 1.704 |
-| I3 | 832.6 µs | 8297.08 ms | 13627.09 ms | 8292.77 ms | 0.2 | 3702 | 1.607 |
-| I1+I2 | 5.01 ms | 12505.23 ms | 20623.08 ms | 12502.37 ms | 0.2 | 3702 | 1.890 |
-| I1+I3 | 7.42 ms | 7901.29 ms | 11135.47 ms | 7900.39 ms | 0.2 | 3702 | 1.615 |
-| I2+I3 | 733.8 µs | 8377.22 ms | 11393.98 ms | 8366.26 ms | 0.2 | 3702 | 1.606 |
-| I1+I2+I3 | 4.97 ms | 7263.19 ms | 10918.60 ms | 7262.59 ms | 0.2 | 3702 | 1.616 |
+### (a) EC full is worse than ec_B0
 
-## Regime `ec`
+**Hypothesis.** The EC full regression is caused by one of I1/I2/I3, and the 5–7 s pre-NAND wait on the worst EC batches is host admission, media read time, suspend, an EC parity join inside the SSD, or queueing in front of NAND.
 
-| Ablation | Batch p50 | Batch p99 | Batch p99.9 | EC synth p99 | EC synth p99.9 | Read BW MB/s | N batches | WAF |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| B0 | 99.73 ms | 1887.73 ms | 8151.02 ms | 7832.94 ms | 8206.73 ms | 0.3 | 2754 | 2.471 |
-| I1 | 3.23 ms | 7016.64 ms | 17784.36 ms | 17369.66 ms | 18680.99 ms | 0.3 | 2754 | 2.630 |
-| I2 | 1.86 ms | 1902.63 ms | 8038.11 ms | 7944.88 ms | 8047.07 ms | 0.3 | 2754 | 2.477 |
-| I3 | 75.73 ms | 2764.41 ms | 8150.59 ms | 8038.03 ms | 8334.48 ms | 0.3 | 2754 | 2.599 |
-| I1+I2 | 1.69 ms | 8439.24 ms | 19381.32 ms | 18746.45 ms | 21094.15 ms | 0.3 | 2754 | 2.614 |
-| I1+I3 | 2.25 ms | 7016.69 ms | 17784.36 ms | 17263.97 ms | 18462.08 ms | 0.3 | 2754 | 2.661 |
-| I2+I3 | 874.7 µs | 3093.25 ms | 7801.68 ms | 7632.65 ms | 8046.98 ms | 0.3 | 2754 | 2.596 |
-| I1+I2+I3 | 1.58 ms | 8500.07 ms | 19461.64 ms | 18960.32 ms | 21156.27 ms | 0.3 | 2754 | 2.680 |
+**Test.** Compare all eight EC ablations at the same load. Break the worst batch of each EC run into host_admit, pre_nand, NAND, suspend, and `gc_wait_ns`. Rerun ec_B0, ec_I1, and ec_full with an env-gated die log (`MQSIM_KV_DIE_LOG`) covering the worst-batch window. Those reruns reproduced the official worst-batch latency exactly: ec_B0 batch 37 at 6287.143 ms, ec_I1 batch 155 at 8971.947 ms, ec_full batch 109 at 7116.445 ms.
 
-## GC copy-back & die imbalance (from result XML)
+**Evidence.**
 
-| Ablation (regime) | GC program pages | Die GC imbalance (max/min) | Layout mapped % |
-|---|---:|---:|---:|
-| B0 (ec) | 1013282 | — | 90.00 |
-| I1 (ec) | 1122504 | — | 90.00 |
-| I2 (ec) | 1017221 | — | 90.00 |
-| I3 (ec) | 1101377 | — | 90.00 |
-| I1+I2 (ec) | 1111638 | — | 90.00 |
-| I1+I3 (ec) | 1144180 | — | 90.00 |
-| I2+I3 (ec) | 1099551 | — | 90.00 |
-| I1+I2+I3 (ec) | 1157495 | — | 90.00 |
-| B0 (ne) | 3007881 | — | 90.00 |
-| I1 (ne) | 3863988 | — | 90.00 |
-| I2 (ne) | 3043639 | — | 90.00 |
-| I3 (ne) | 2621832 | — | 90.00 |
-| I1+I2 (ne) | 3847361 | — | 90.00 |
-| I1+I3 (ne) | 2656872 | — | 90.00 |
-| I2+I3 (ne) | 2620121 | — | 90.00 |
-| I1+I2+I3 (ne) | 2660765 | — | 90.00 |
+| Tag | batch p99 ms | EC k-of-(k+1) p99 ms | WAF | GC flash programs | worst-batch dominant stage |
+|---|---:|---:|---:|---:|---|
+| ec_B0 | 5736.359 | 6118.544 | 2.507 | 1038397 | pre_nand 4.5–6.0 s |
+| ec_I1 | 7656.766 | 8222.461 | 2.658 | 1142291 | NAND 6.28 s on the slowest read |
+| ec_I2 | 5484.558 | 5635.064 | 2.504 | 1035832 | pre_nand ~5.3 s |
+| ec_I3 | 5890.318 | 6258.267 | 2.721 | 1185573 | pre_nand ~5.1 s |
+| ec_I1_I2 | 7016.524 | 8140.056 | 2.630 | 1123157 | pre_nand up to 8.2 s |
+| ec_I1_I3 | 6789.369 | 7107.062 | 2.696 | 1168193 | pre_nand ~5.3 s |
+| ec_I2_I3 | 5288.469 | 5596.356 | 2.721 | 1185455 | pre_nand ~4.9 s |
+| ec_full | 6386.927 | 6741.665 | 2.695 | 1167435 | pre_nand 7.050 s |
 
-## Mechanism counters (from result XML)
+User flash programs are 688852 on every EC ablation. The WAF movement is GC programs.
 
-| Ablation (regime) | SWA_Padding_Pages | SWA_Plane_Aligned_Writes | Bimodal_Small_Tier_Placements | Bimodal_Large_Tier_Placements | Straggler_Page_Promotions | Straggler_Suspend_Issued | Straggler_Suspend_Capped | Straggler_Starvation_Cap_Hits | Deferred_Trim_Enqueued | Deferred_Trim_Applied | Deferred_Trim_Superseded | Trim_Invalidate_Calls | Trim_GcLock_Hits | Trim_GcLock_Dropped | Proactive_ZeroCopy_Erases |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| B0 (ec) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| I1 (ec) | 18162 | 168843 | 164467 | 168843 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 208242 | 63 | 63 | 0 |
-| I2 (ec) | 0 | 0 | 0 | 0 | 1782 | 560 | 10267 | 2 | 0 | 0 | 0 | 208242 | 68 | 68 | 0 |
-| I3 (ec) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 114 | 103 | 11 | 208345 | 114 | 0 | 13141 |
-| I1+I2 (ec) | 18162 | 168910 | 165262 | 168910 | 1070 | 542 | 3671 | 0 | 0 | 0 | 0 | 208242 | 88 | 88 | 0 |
-| I1+I3 (ec) | 18162 | 167429 | 150237 | 167429 | 0 | 0 | 0 | 0 | 138 | 129 | 9 | 208371 | 138 | 0 | 13856 |
-| I2+I3 (ec) | 0 | 0 | 0 | 0 | 1431 | 475 | 1881 | 2 | 128 | 113 | 15 | 208355 | 128 | 0 | 13178 |
-| I1+I2+I3 (ec) | 18162 | 167736 | 151386 | 167736 | 869 | 480 | 2768 | 1 | 155 | 132 | 23 | 208374 | 155 | 0 | 13707 |
-| B0 (ne) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| I1 (ne) | 12033 | 1086280 | 768770 | 1086280 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1308062 | 760 | 760 | 0 |
-| I2 (ne) | 0 | 0 | 0 | 0 | 1662 | 665 | 13898 | 17 | 0 | 0 | 0 | 1308062 | 330 | 330 | 0 |
-| I3 (ne) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 415 | 393 | 22 | 1308455 | 415 | 0 | 18852 |
-| I1+I2 (ne) | 12033 | 1086125 | 775047 | 1086125 | 1122 | 683 | 6447 | 3 | 0 | 0 | 0 | 1308062 | 769 | 769 | 0 |
-| I1+I3 (ne) | 12033 | 1083582 | 685564 | 1083582 | 0 | 0 | 0 | 0 | 859 | 714 | 145 | 1308776 | 859 | 0 | 20514 |
-| I2+I3 (ne) | 0 | 0 | 0 | 0 | 1166 | 575 | 2134 | 8 | 392 | 358 | 34 | 1308420 | 392 | 0 | 18858 |
-| I1+I2+I3 (ne) | 12033 | 1083866 | 690073 | 1083866 | 882 | 763 | 4187 | 1 | 914 | 746 | 168 | 1308808 | 914 | 0 | 20519 |
+ec_full worst batch 109, slowest read, LBA 0, 88 sectors: host_admit 0.013 ms class, pre_nand 7050.074 ms, NAND 66.359 ms, suspend 0, `gc_wait_ns` 0. The other two reads of that batch also wait seconds before the first page issue (pre_nand 4280.180 ms and 5915.075 ms).
 
-Idea-3 TRIM/erase: Deferred enq/applied/superseded and proactive zero-copy erases are in the XML keys above (full list in FTL attributes).
+Die log for that slowest read, request 4723: three pages. The first page to issue waited 7050.074 ms, matching pre_nand. The last page, LPA 0 on channel 0 chip 0 die 0, waited 7116.359 ms from TSU enqueue to issue. After issue, that page completed in under 0.1 ms. The user-read queue max wait on ec_full is 7.116 s, equal to the batch latency.
 
-### I3 / TRIM diagnostic
+During the 7116.359 ms wait of that page:
 
-Trace conversion emits TRIM NVMe ops on cache evictions (`trim_on=true` in `trace_engine_stamp`). **Deferred_Trim_Enqueued** increments only when `InvalidateLpa` hits an LPA **locked for GC** (`isLpaLockedForGc`); otherwise TRIM invalidates synchronously and never touches deferred counters.
+- the target die was busy 41.1% of the wait and idle 58.9%
+- the chip, either die, was busy 92.3%
+- chip issues in the window: GC read 8608, GC write 8713, GC erase 373, user read 1366, user write 1144
+- 554 of the same-die user reads issued while the chip status was IDLE
+- die user-read depth at enqueue was small; later host reads did not pass this page; 609 partial-page update reads enqueued after this page issued before it
 
-| Tag | TRIM rows in kv_requests.csv | Deferred enq | Applied | Proactive ZC erase |
-|---|---:|---:|---:|---:|
-| ec_B0 | 53094 | 0 | 0 | 0 |
-| ec_I3 | 53094 | 114 | 103 | 13141 |
-| ec_I1_I3 | 53094 | 138 | 129 | 13856 |
-| ec_I2_I3 | 53094 | 128 | 113 | 13178 |
-| ec_full | 53094 | 155 | 132 | 13707 |
-| ne_B0 | 35228 | 0 | 0 | 0 |
-| ne_I3 | 35228 | 415 | 393 | 18852 |
-| ne_I1_I3 | 35228 | 859 | 714 | 20514 |
-| ne_I2_I3 | 35228 | 392 | 358 | 18858 |
-| ne_full | 35228 | 914 | 746 | 20519 |
+ec_B0 batch 37 shows the same shape. The last page of the slowest read waited 6287.036 ms in the user-read queue on channel 1 chip 0 die 0. Chip busy during that wait was 94.9%. Die busy was 45.8%. Suspend on the batch reads was 0–0.1 ms. `Preemptible_GC_Enabled=false`, and `GCIsInUrgentMode` returns true whenever preemptible GC is off. In that mode `serviceReadTransaction` returns false while the GC write queue or GC erase queue is nonempty, so user reads on that chip wait.
 
-**ne_I1 slowest completed batch:** id=189 latency=25004.84 ms (see kv_batches.csv).
+`gc_wait_ns` stays 0 because it only accumulates time parked behind an LPA GC barrier. It does not count TSU queue time behind GC.
 
-### ne_I1 worst-batch stage breakdown
+The SSD does not join EC fragments. k-of-(k+1) is computed after the run from independent shard reads. The batch ends when the slowest fragment read completes.
 
-Batch latency is last completion minus first arrival. Per-request stages: host_admit = NVMe initiation − host arrival (time the request waited before the device fetched it); queueing = enqueue−arrival on the host flow; staging/deferred SWA = staging_done−ftl_arrive on SWA writes (0 for reads); pre_nand = nand_issue−ftl_arrive (mapping, TSU wait, die occupancy); suspend/resume = PHY suspend command time charged to the request; GC stall = time parked on a GC LPA barrier; NAND = nand_complete−nand_issue; post_nand = completion−nand_complete.
+**Conclusion.** Real effect. I1 is the large EC latency regression (batch p99 7656.766 ms versus 5736.359 ms). I3 is the large EC WAF regression (2.721) and a small latency regression. I2 is slightly better than ec_B0. Full keeps I1's GC increase and I3's WAF increase, and I2 only partly offsets I1, so full stays worse than ec_B0. The 5–7 s pre-NAND wait is time in the per-chip user-read queue before the first page is issued. It is not host admission, not media time, not suspend, and not a parity dependency. Urgent non-preemptible GC and GC occupancy of the chip are part of the wait. The die log also shows later update reads passing a queued host read while the chip was idle; the scheduler reason for that reordering is unresolved.
 
-| batch | n | max e2e ms | max host_admit ms | max queue ms | max staging/SWA ms | max pre_nand ms | max suspend ms | max GC stall ms | max NAND ms |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 189 | 1 | 25004.84 | 25000.00 | 0.001 | 0.00 | 2.40 | 0.000 | 0.000 | 2.398 |
-| 188 | 1 | 25002.44 | 25000.00 | 0.001 | 0.00 | 0.00 | 0.000 | 0.000 | 2.400 |
-| 403 | 1 | 20539.08 | 20534.82 | 0.001 | 0.00 | 0.04 | 0.601 | 0.000 | 4.185 |
-| 1360 | 1 | 19357.86 | 19357.61 | 0.001 | 0.00 | 0.00 | 0.000 | 0.000 | 0.212 |
-| 460 | 1 | 19245.18 | 19242.77 | 0.001 | 0.00 | 0.00 | 0.000 | 0.000 | 2.369 |
+### (b) ne_B0 batch p99 is 13.2 s at about 20% mean die busy
 
-| batch | seq | op | size | e2e ms | host_admit ms | queue ms | staging/SWA ms | pre_nand ms | suspend ms | GC stall ms | NAND ms | post_nand ms |
-|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 189 | 5953 | READ | CSA | 25004.84 | 25000.00 | 0.001 | 0.00 | 2.40 | 0.000 | 0.000 | 2.398 | 0.037 |
-| 188 | 5950 | READ | CSA | 25002.44 | 25000.00 | 0.001 | 0.00 | 0.00 | 0.000 | 0.000 | 2.400 | 0.037 |
-| 403 | 11011 | READ | CSA | 20539.08 | 20534.82 | 0.001 | 0.00 | 0.04 | 0.601 | 0.000 | 4.185 | 0.037 |
-| 1360 | 31112 | READ | CSA | 19357.86 | 19357.61 | 0.001 | 0.00 | 0.00 | 0.000 | 0.000 | 0.212 | 0.037 |
-| 460 | 12497 | READ | CSA | 19245.18 | 19242.77 | 0.001 | 0.00 | 0.00 | 0.000 | 0.000 | 2.369 | 0.037 |
+**Hypothesis.** A single read should not spend ~15 s in NAND. The NAND stage may include suspend time, queue time inside the chip, or a measurement bug. The wait may also be one hot die.
 
-On this matrix the worst ne_I1 batch is 25004.84 ms, of which host admission is 25000.00 ms. The worst reads share a burst arrival timestamp with hundreds to thousands of writes/TRIMs and are not fetched by NVMe until that backlog drains. After admission, FTL/NAND/GC/suspend are milliseconds.
+**Test.** Join the worst batch to the stage CSV. Compare the NAND interval with the result-XML user-read queue max wait. Rerun ne_B0 with the die log over the worst-batch window. The diagnostic batch log already matches the official worst batch: batch 234, 16611.433 ms. The die log recorded all 28 pages of that read.
 
-## Time-scale sweep (measured chip busy)
+**Evidence.**
 
-# Phase-1 time_scale sweep
+ne_B0 worst batch 234 is one CSA read, request 7013, LBA 0, 880 sectors, 28 pages. host_admit is 0.005 ms. pre_nand is 0.499 ms. NAND is 16610.890 ms. suspend is 6.301 ms. `gc_wait_ns` is 0. serviced time equals NAND completion.
 
-Chip busy % is the mean of `1 - Fraction_of_Time_Idle` across FlashChips.
-Larger `time_scale` compresses trace arrivals (`t_ns = delta_ms * 1e6 / time_scale`).
-On this 32-chip device the measured idle-based busy saturates below 2%;
-the 10/40/70% targets were not reachable. Each row reports the measured fraction.
+The 28 pages were enqueued together at 16799607456 ns. The first page issued 0.499 ms later. The last page, LPA 25 on channel 9 chip 1 die 0, issued 16611.298 ms after enqueue and completed 0.090 ms after issue. The XML user-read queue max wait is 16611298 us on channel 9 chip 1, the same 16.611 s.
 
-| Point | time_scale NE/EC | Config | rc | serviced | chip busy % |
-|---|---|---|---:|---:|---:|
-| default_matrix_load | 0.12/0.65 | ne_B0 | 0 | 157690 | 0.086 |
-| default_matrix_load | 0.12/0.65 | ne_full | 0 | 157690 | 0.108 |
-| default_matrix_load | 0.12/0.65 | ec_B0 | 0 | 241650 | 0.147 |
-| default_matrix_load | 0.12/0.65 | ec_full | 0 | 241650 | 0.169 |
-| compressed_mid_load | 14.0/45.0 | ne_B0 | 0 | 157690 | 0.707 |
-| compressed_mid_load | 14.0/45.0 | ne_full | 0 | 157690 | 0.950 |
-| compressed_mid_load | 14.0/45.0 | ec_B0 | 0 | 241650 | 1.304 |
-| compressed_mid_load | 14.0/45.0 | ec_full | 0 | 241650 | 1.467 |
-| compressed_high_load | 200.0/400.0 | ne_B0 | 0 | 157690 | 0.702 |
-| compressed_high_load | 200.0/400.0 | ne_full | 0 | 157690 | 0.925 |
-| compressed_high_load | 200.0/400.0 | ec_B0 | 0 | 241650 | 1.290 |
-| compressed_high_load | 200.0/400.0 | ec_full | 0 | 241650 | 1.450 |
+Page queue waits for that read: minimum 0.499 ms, median 7278.776 ms, maximum 16611.298 ms. 22 of 28 pages waited more than 5 s. Those 28 pages landed on 28 different chips, and every one of them landed on die 0 of its chip. This is not one hot die holding the whole read. Mean die busy of 20.070% is the average over the whole run; it does not describe the queue at this tail.
 
-## Harness validation
+During the last page's 16611.298 ms wait on channel 9 chip 1 die 0:
 
-**INVALID_HARNESS**
-- ne_B0: Batch_p99=9461.760319869963 ms >= 5000
-- ne_I1: Batch_p99=12148.002502139967 ms >= 5000
-- ne_I2: Batch_p99=9196.082436289998 ms >= 5000
-- ne_I3: Batch_p99=8297.079842259993 ms >= 5000
-- ne_I1_I2: Batch_p99=12505.227008379996 ms >= 5000
-- ne_I1_I3: Batch_p99=7901.285662779998 ms >= 5000
-- ne_I2_I3: Batch_p99=8377.219202709983 ms >= 5000
-- ne_full: Batch_p99=7263.193975799999 ms >= 5000
-- ec_I1: Batch_p99=7016.638869719281 ms >= 5000
-- ec_I1_I2: Batch_p99=8439.241065759348 ms >= 5000
-- ec_I1_I3: Batch_p99=7016.691920069281 ms >= 5000
-- ec_full: Batch_p99=8500.069382649302 ms >= 5000
+- die busy 43.0%, die idle 9.474 s
+- chip busy 95.0%
+- die busy time is mostly GC writes and GC erases, mixed with user writes
+- 2703 user reads issued on that die, 2596 of them while the chip status was IDLE
+- die user-read depth was 6 at enqueue and reached 741
+- later host reads did not pass this page; 2669 later update reads did
 
-## Go / No-Go
+Read NAND latency over the whole ne_B0 run: p50 52.286 ms, p99 13202.106 ms, max 16610.890 ms. Suspend max is 9.801 ms. Suspend does not explain a 15 s NAND stage.
 
-**INVALID_HARNESS** — harness=INVALID_HARNESS.
+**Conclusion.** Real effect, with a measurement-definition issue. The 16.6 s end-to-end latency is real. The stage named NAND is first-page issue to last-page completion, so it includes the other pages' wait in the per-chip user-read queue. It is not media time: the last page's media service was 0.090 ms. Suspend is included and is only 6.301 ms. The first page issued in 0.499 ms, which is why pre_nand stays small while NAND absorbs the rest. The wait is spread across most chips of this read, all on die 0, with multi-second user-read queues. The same unresolved update-read reordering seen on EC is present on this die.
 
-Chris criteria vs B0 (positive latency delta = improvement): GO if NE batch p99 ≥15% and p99.9 ≥10% better, EC k-of-(k+1) p99 ≥10% better, BW drop ≤5%, WAF rise ≤5%; NO_GO if NE p99 <5% better or WAF +15% or BW −10%; otherwise CONDITIONAL_PIVOT.
+### (c) Other surprises in the 16 runs
 
-| Metric | B0 | full | delta |
-|---|---:|---:|---:|
-| NE batch p99 | 9461.76 ms | 7263.19 ms | +23.2% |
-| NE batch p99.9 | 15072.43 ms | 10918.60 ms | +27.6% |
-| EC k-of-(k+1) p99 | 7832.94 ms | 18960.32 ms | -142.1% |
-| NE read BW | 0.211 MB/s | 0.211 MB/s | drop -0.0% |
-| EC read BW | 0.297 MB/s | 0.297 MB/s | drop +0.0% |
-| NE WAF | 1.696 | 1.616 | -4.7% |
-| EC WAF | 2.471 | 2.680 | +8.5% |
+**ne_I1 and ne_I1_I2 fill the 1 GiB staging buffer.**
 
-Chris comparison on these numbers (independent of the 5 s harness gate): **CONDITIONAL_PIVOT**.
+Hypothesis: I1 increases host write volume until staging overflows. Test: compare staging peak, cache_reject, host_admit, user programs, and GC programs. Evidence: user flash programs are 4322556 on every NE ablation. ne_I1 GC programs are 4694077 versus ne_B0 2963864. ne_I1 staging peak is exactly 1073741824, cache_reject 399213, max_backlog 3834, host_admit p99 9600.0043 ms. ne_I1_I2 is the same shape: GC programs 4707059, cache_reject 466178, host_admit p99 9485.1900 ms. ne_I1 worst batch 627 is 18621.093 ms, of which host_admit is 11632.705 ms and NAND is 6988.151 ms. ne_I3, ne_I1_I3, and ne_full have lower GC program counts (2697444, 2747137, 2670520) and stay under the staging cap with cache_reject 0. Conclusion: real effect. I1 raises GC work without raising user programs. The device drains writes more slowly, the 1 GiB staging buffer fills, and admission stalls for seconds. I3's lower GC count is why I1+I3 and full do not overflow. Staging was not raised.
 
-NE full vs B0 batch p99 delta: **+23.2%** (positive = improvement).
+**NE combinations are not monotonic.**
 
+Hypothesis: adding ideas should move latency in one direction. Test: compare single ideas with pairs. Evidence: ne_I1 batch p99 12732.243 ms and ne_I3 7487.609 ms, but ne_I1_I3 is 2357.344 ms. ne_full is 988.386 ms. ne_I2_I3 is 4597.477 ms, better than either I2 or I3 alone. Conclusion: real effect. I1 alone is dominated by staging admission and extra GC. I3 removes enough GC work that I1+I3 stays inside the 1 GiB buffer and the batch tail falls below both parents.
+
+**EC I3 raises WAF more than it raises latency.**
+
+Hypothesis: a WAF jump should move the read tail by a similar amount. Test: compare ec_I3 and ec_I2_I3 with ec_B0. Evidence: ec_I3 WAF 2.721 versus ec_B0 2.507, batch p99 5890.318 versus 5736.359 ms. ec_I2_I3 WAF is also 2.721, and batch p99 is 5288.469 ms, the best EC row. Conclusion: real effect. The EC WAF increase from I3 is GC programs. It does not by itself set the read tail. I1's latency regression is larger than its WAF regression.
+
+**`gc_wait_ns` is zero on every inspected read, including reads that waited seconds.**
+
+Hypothesis: the counter should be nonzero if GC blocks reads. Test: read the increment site and compare with die timelines. Evidence: `kvGcWaitNs` is added only when a read parked on an LPA barrier is released. The worst EC and NE reads have `gc_wait_ns` 0 and multi-second TSU queue waits, while GC reads, writes, and erases run on the same chip during those waits. Conclusion: measurement gap, not proof that GC is idle. The counter does not measure urgent-GC read blocking. No counter fix is in this result.
+
+**I2 suspend-cap counter is much larger than suspend-issued.**
+
+Hypothesis: a cap counter should stay near zero if the cap is rare. Test: read the I2 counters. Evidence: ne_I2 `KV_Straggler_Suspend_Issued=702`, `KV_Straggler_Suspend_Capped=68323`, `KV_Straggler_Starvation_Cap_Hits=100`. ec_I2 issued 614 and capped 13464. Conclusion: real effect of the configured cap. The capped path is the common path on this load, and I2 still leaves a multi-second NE tail (batch p99 8239.741 ms).
+
+## Still pending
+
+- Maximum sustainable load on 1 GiB staging, with die busy beside chip busy
+- Second-load 16-run matrix
+- ASAN smoke and B0 stock parity on the `b056417` binary
+- Final Chris Go/No-Go after that second point

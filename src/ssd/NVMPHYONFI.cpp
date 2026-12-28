@@ -1,4 +1,5 @@
 #include "NVMPHYONFI.h"
+#include "KvDieLog.h"
 
 namespace SSD_Components {
 	void NVMPHYONFI::ConnectToTransactionServicedSignal(TransactionServicedHandlerType function, void* context)
@@ -15,6 +16,7 @@ namespace SSD_Components {
 	*/
 	void NVMPHYONFI::broadcastTransactionServicedSignal(NVMTransactionFlash* transaction)
 	{
+		kvDieLog("complete", transaction, -1, -1);
 		for (auto& binding : connectedTransactionServicedHandlers) {
 			binding.second(binding.first, transaction);
 		}

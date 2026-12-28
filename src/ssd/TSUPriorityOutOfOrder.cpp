@@ -4,6 +4,7 @@
 #include "../nvm_chip/FlashMemory/FlashParameterSet.h"
 #include "DeviceParameterSet.h"
 #include "SSD_Defs.h"
+#include "KvDieLog.h"
 
 namespace SSD_Components
 {
@@ -359,6 +360,7 @@ void TSUPriorityOutOfOrder::Schedule()
                     if (Max_Transactions_Per_Chip_Queue == 0 || q.size() < Max_Transactions_Per_Chip_Queue) {
                         q.push_back((*it));
                         pushed = true;
+                        kvDieLog("enqueue", *it, -1, -1);
                     }
                 }
                 break;

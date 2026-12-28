@@ -3,6 +3,7 @@
 #include "../sim/Engine.h"
 #include "NVMPHYONFINVDDR2.h"
 #include "Stats.h"
+#include "KvDieLog.h"
 
 namespace SSD_Components {
 	/*hack: using this style to emulate event/delegate*/
@@ -231,6 +232,15 @@ namespace SSD_Components {
 			}
 		}
 		ONFIChannelBase* target_channel = channels[transaction_list.front()->address.ChannelID];
+		{
+			NVM::FlashMemory::FlashChip* log_chip = target_channel->Chips[transaction_list.front()->address.ChipID];
+			const int chip_status = static_cast<int>(GetChipStatus(log_chip));
+			ChipBookKeepingEntry* log_bke = &bookKeepingTable[transaction_list.front()->address.ChannelID][transaction_list.front()->address.ChipID];
+			const int die_free = log_bke->Die_book_keeping_records[transaction_list.front()->address.DieID].Free ? 1 : 0;
+			for (NVMTransactionFlash* tr : transaction_list) {
+				kvDieLog("issue", tr, chip_status, die_free);
+			}
+		}
 
 		/* M1.3.  SCA channels dispatch through their own path -- a genuinely
 		 * different resource-acquisition pattern (separate CA/DQ buses), not
