@@ -1,5 +1,7 @@
 # Phase 1 results (KV SSD / toolagent slice)
 
+Superseded baseline. This file reports the 40% matrix on commit `b0564176e7eb8eb646a4dd62c013148e2c700cb0` with `Preemptible_GC_Enabled=false` and `GC_Exec_Threshold=0.12000`. The current baseline is preemptible GC with stock thresholds. Those four-run numbers, and the idle-chip read check, are in `experiments/kv_ssd/INTERIM_CORRECTNESS.md`.
+
 This file reports the 40% chip-busy matrix on commit `b0564176e7eb8eb646a4dd62c013148e2c700cb0`, trace stamp `24e0462f5773`, run tag `release`, max_requests=3000, Relay_Count=2. time_scale is NE 2.5 and EC 8.0. Every ablation uses `Write_Staging_SRAM_Capacity=1073741824` (1 GiB) and `Queue_Fetch_Size=4096`.
 
 1 GiB is the ~1 GB DRAM per TB controller budget, which implies a ~1 TB class device. The P1 NE geometry is 64 GiB and the P1 EC geometry is 30 GiB.

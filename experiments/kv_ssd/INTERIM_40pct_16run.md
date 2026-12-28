@@ -1,5 +1,7 @@
 # Interim 40% 16-run matrix
 
+Superseded baseline. This matrix used `Preemptible_GC_Enabled=false` and `GC_Exec_Threshold=0.12000`. The current baseline is in `experiments/kv_ssd/INTERIM_CORRECTNESS.md`.
+
 Commit `b0564176e7eb8eb646a4dd62c013148e2c700cb0`. Trace stamp `24e0462f5773`. Run tag `release`. max_requests=3000. Relay_Count=2.
 time_scale NE 2.5 / EC 8.0. Write staging is 1 GiB (`Write_Staging_SRAM_Capacity=1073741824`) and `Queue_Fetch_Size=4096` on every ablation.
 
