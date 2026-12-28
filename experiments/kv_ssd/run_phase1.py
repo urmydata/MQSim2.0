@@ -42,17 +42,21 @@ class Ablation:
     bimodal: bool = False
     batch_straggler: bool = False
     idea3: bool = False
+    plane_aligned: bool = False
+    die_interleaved: bool = False
 
 
+# Old I1 small-tier scatter is not in this set. I4a is the placement idea.
 ABLATIONS: list[Ablation] = [
     Ablation("B0"),
-    Ablation("I1", bimodal=True),
+    Ablation("I4a", plane_aligned=True),
     Ablation("I2", batch_straggler=True),
     Ablation("I3", idea3=True),
-    Ablation("I1_I2", bimodal=True, batch_straggler=True),
-    Ablation("I1_I3", bimodal=True, idea3=True),
+    Ablation("I4a_I2", plane_aligned=True, batch_straggler=True),
+    Ablation("I4a_I3", plane_aligned=True, idea3=True),
     Ablation("I2_I3", batch_straggler=True, idea3=True),
-    Ablation("full", bimodal=True, batch_straggler=True, idea3=True),
+    Ablation("full", plane_aligned=True, batch_straggler=True, idea3=True),
+    Ablation("I4a_I4b", plane_aligned=True, die_interleaved=True),
 ]
 
 REGIMES = {
@@ -317,6 +321,8 @@ def run_one(
         ssd_tpl,
         {
             "ENABLE_BIMODAL_PLACEMENT": bool_xml(ablation.bimodal),
+            "ENABLE_PLANE_ALIGNED_KV": bool_xml(ablation.plane_aligned),
+            "ENABLE_DIE_INTERLEAVED_READ": bool_xml(ablation.die_interleaved),
             "ENABLE_BATCH_STRAGGLER_TSU": bool_xml(ablation.batch_straggler),
             "ENABLE_DEFERRED_TRIM": bool_xml(ablation.idea3),
             "ENABLE_PROACTIVE_ZEROCOPY_ERASE": bool_xml(ablation.idea3),
@@ -331,7 +337,9 @@ def run_one(
             "TRACE_FILE": str((trace_dir / "kv.trace").resolve()),
             "SIDECAR_FILE": str((trace_dir / "kv.trace.sidecar").resolve()),
             "BATCH_LOG_PREFIX": str((run_dir / "kv").resolve()),
-            "INITIAL_OCCUPANCY_PERCENTAGE": INITIAL_OCCUPANCY_BY_REGIME[regime_key],
+            "INITIAL_OCCUPANCY_PERCENTAGE": str(
+                suite_meta.get("occupancy", INITIAL_OCCUPANCY_BY_REGIME[regime_key])
+            ),
         },
     )
     if cmd_suspension is not None:
@@ -354,6 +362,8 @@ def run_one(
             "bimodal": ablation.bimodal,
             "batch_straggler": ablation.batch_straggler,
             "idea3": ablation.idea3,
+            "plane_aligned": ablation.plane_aligned,
+            "die_interleaved": ablation.die_interleaved,
         },
     }
 
@@ -388,7 +398,8 @@ def run_one(
     meta["mapped_frac_pct"] = mapped_pct
     meta.update(parse_flow_counts(proc.stdout))
     ok = proc.returncode == 0
-    if ok and mapped_pct is not None and mapped_pct < MIN_MAPPED_FRAC_PCT:
+    required_mapped = float(suite_meta.get("occupancy", MIN_MAPPED_FRAC_PCT))
+    if ok and mapped_pct is not None and mapped_pct + 0.05 < required_mapped:
         ok = False
         meta["mapped_frac_fail"] = True
     meta["status"] = "ok" if ok else "failed"
@@ -424,6 +435,12 @@ def main() -> int:
     )
     ap.add_argument("--time-scale-ne", type=float, default=None)
     ap.add_argument("--time-scale-ec", type=float, default=None)
+    ap.add_argument(
+        "--occupancy",
+        type=int,
+        default=None,
+        help="Initial occupancy percent. Default is the Phase-1 90.",
+    )
     ap.add_argument(
         "--jobs",
         type=int,
@@ -489,6 +506,7 @@ def main() -> int:
         "generated_root": str(generated),
         "reproducer_env": reproducer,
         "cmd_suspension_override": args.cmd_suspension,
+        "occupancy": args.occupancy if args.occupancy is not None else int(INITIAL_OCCUPANCY_BY_REGIME["ne"]),
     }
     (suite_root / "suite_stamp.json").write_text(json.dumps(suite_meta, indent=2) + "\n")
 

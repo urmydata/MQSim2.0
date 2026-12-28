@@ -533,6 +533,12 @@ bool TSUOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *chip)
 			suspensionRequired = !_NVMController->IsDieAvailable(chip, candidate->address.DieID);
 		}
 		break;
+	case ChipStatus::READING:
+	case ChipStatus::WAIT_FOR_DATA_OUT:
+		if (!DeviceParameterSet::Enable_Die_Interleaved_Read) {
+			return false;
+		}
+		break;
 	default:
 		return false;
 	}

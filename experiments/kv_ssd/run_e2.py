@@ -45,6 +45,8 @@ def run_one(job: dict) -> dict:
     ]
     if job.get("layout"):
         cmd.extend(["--layout", job["layout"]])
+    if job.get("die_log"):
+        cmd.append("--die-log")
     env = os.environ.copy()
     if job.get("evict_trim"):
         env["MQSIM_KV_EVICT_TRIM"] = "1"
@@ -66,11 +68,32 @@ def run_one(job: dict) -> dict:
     }
 
 
-def build_jobs(root: Path, ablations: list[str], modes: list[str]) -> list[dict]:
+# Stock-parity B0 cannot precondition 95% once lazy FDP frontiers are off.
+# 84% is the highest dense layout fill that places. See INTERIM_E2_I4.md.
+E2_OCCUPANCY = 84
+E2_LAYOUT_PAGES = 3025385
+SIZE_PAGES = {"128k": 8, "256k": 16, "512k": 32, "640k": 40, "2m": 128, "4m": 256}
+
+
+def write_size_layout(path: Path, size: str) -> None:
+    pages = SIZE_PAGES[size]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
+        start = 0
+        while start < E2_LAYOUT_PAGES:
+            last = min(start + pages, E2_LAYOUT_PAGES) - 1
+            f.write(f"{start} {last} CSA 0\n")
+            start += pages
+
+
+def build_jobs(root: Path, ablations: list[str], modes: list[str], sizes: list[str] | None = None) -> list[dict]:
     jobs = []
+    sizes = sizes or list(SIZES)
+    for size in sizes:
+        write_size_layout(root / "layouts" / f"{size}.txt", size)
     for ablation in ablations:
         for mode in modes:
-            for size in SIZES:
+            for size in sizes:
                 for qd in QDS:
                     name = f"{ablation}_{mode}_{size}_qd{qd}"
                     jobs.append({
@@ -78,13 +101,14 @@ def build_jobs(root: Path, ablations: list[str], modes: list[str]) -> list[dict]
                         "size": size,
                         "qd": qd,
                         "requests": requests_for(size),
-                        "occupancy": 95,
+                        "occupancy": E2_OCCUPANCY,
                         "read_pct": 100 if mode == "read" else 86,
                         "ablation": ablation,
                         "mode": mode,
                         "evict_trim": mode == "mix",
                         "mqsim": str(run_e1.DEFAULT_MQSIM),
-                        "layout": str(run_e1.DEFAULT_LAYOUT),
+                        "layout": str(root / "layouts" / f"{size}.txt"),
+                        "die_log": True,
                     })
     return jobs
 
@@ -92,12 +116,13 @@ def build_jobs(root: Path, ablations: list[str], modes: list[str]) -> list[dict]
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", type=Path, default=Path("/tmp/e2_matrix"))
-    ap.add_argument("--ablation", action="append", choices=("B0", "full"))
+    ap.add_argument("--ablation", action="append", choices=("B0", "I4a", "I4a+I4b", "full"))
+    ap.add_argument("--size", action="append", choices=SIZES)
     ap.add_argument("--mode", action="append", choices=("read", "mix"))
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--stock-parity", action="store_true")
     args = ap.parse_args()
-    ablations = args.ablation or ["B0", "full"]
+    ablations = args.ablation or ["B0", "I4a"]
     modes = args.mode or ["read", "mix"]
     args.root.mkdir(parents=True, exist_ok=True)
 
@@ -120,7 +145,7 @@ def main() -> None:
                 "mqsim": str(binary),
                 "layout": "",
             })
-    jobs.extend(build_jobs(args.root, ablations, modes))
+    jobs.extend(build_jobs(args.root, ablations, modes, args.size))
 
     # run_e1 requires the layout file to exist. An empty layout path is the
     # parity case: write the config with an empty Preconditioning_Layout_File.
@@ -151,6 +176,8 @@ def run_nolayout(job: dict) -> dict:
     text = run_e1.CONFIG.read_text()
     repl = {
         "{{ENABLE_BIMODAL_PLACEMENT}}": "false",
+        "{{ENABLE_PLANE_ALIGNED_KV}}": "false",
+        "{{ENABLE_DIE_INTERLEAVED_READ}}": "false",
         "{{ENABLE_BATCH_STRAGGLER_TSU}}": "false",
         "{{ENABLE_DEFERRED_TRIM}}": "false",
         "{{ENABLE_PROACTIVE_ZEROCOPY_ERASE}}": "false",

@@ -1,4 +1,5 @@
 #include <cmath>
+#include <algorithm>
 #include <assert.h>
 #include <stdexcept>
 
@@ -884,7 +885,9 @@ namespace SSD_Components
 				return false;
 			}
 			allocatePageInPlaneForUserWrite(write_tr, false);
-			if (DeviceParameterSet::Enable_Bimodal_Placement && isLargeKvWrite(write_tr)) {
+			if (DeviceParameterSet::Enable_Plane_Aligned_KV_Placement) {
+				commitKvPlaneAlignedPagePlaced(write_tr);
+			} else if (DeviceParameterSet::Enable_Bimodal_Placement && isLargeKvWrite(write_tr)) {
 				commitKvLargeTierPagePlaced(write_tr);
 			}
 			transaction->physicalAddressDetermined = true;
@@ -2106,7 +2109,10 @@ namespace SSD_Components
 			default:
 				PRINT_ERROR("Unknown plane allocation scheme type!")
 		}
-		if (DeviceParameterSet::Enable_Bimodal_Placement && transaction->source == Transaction_Source_Type::USERIO
+		if (DeviceParameterSet::Enable_Plane_Aligned_KV_Placement
+			&& transaction->source == Transaction_Source_Type::USERIO) {
+			planKvPlaneAlignedWrite(transaction);
+		} else if (DeviceParameterSet::Enable_Bimodal_Placement && transaction->source == Transaction_Source_Type::USERIO
 			&& _ftl->TSU != nullptr) {
 			if (isLargeKvWrite(transaction)) {
 				planKvLargeTierPlaneSelection(transaction);
@@ -2131,7 +2137,11 @@ namespace SSD_Components
 		if (!is_for_gc) {
 			block_manager->ResolveForegroundPlacementIdentifier(transaction);
 		}
-		if (!is_for_gc && DeviceParameterSet::Enable_Bimodal_Placement && fdpEnabled_
+		if (!is_for_gc && DeviceParameterSet::Enable_Plane_Aligned_KV_Placement && fdpEnabled_
+			&& transaction->source == Transaction_Source_Type::USERIO) {
+			transaction->fdpPlacementIdentifier.reclaimGroupIdentifier = 0;
+			transaction->fdpPlacementIdentifier.placementHandle = 0;
+		} else if (!is_for_gc && DeviceParameterSet::Enable_Bimodal_Placement && fdpEnabled_
 			&& isLargeKvWrite(transaction)) {
 			const uint16_t swa = static_cast<uint16_t>(DeviceParameterSet::SWA_RUH_ID);
 			if (swa > 9) {
@@ -3588,6 +3598,12 @@ namespace SSD_Components
 		auto it = swa_request_placement_.find(request_id);
 		if (it != swa_request_placement_.end()) {
 			releaseSwaDieReservation(it->second, request_id);
+			for (const auto& entry : it->second.superpageDie) {
+				auto owner = swa_die_reserved_.find(entry.second);
+				if (owner != swa_die_reserved_.end() && owner->second == request_id) {
+					swa_die_reserved_.erase(owner);
+				}
+			}
 		}
 		swa_request_placement_.erase(request_id);
 	}
@@ -3633,7 +3649,9 @@ namespace SSD_Components
 
 	void AddressMappingUnitPageLevel::OnKvUserRequestCompleted(UserRequest* request)
 	{
-		if (request == nullptr || !DeviceParameterSet::Enable_Bimodal_Placement) {
+		if (request == nullptr
+			|| (!DeviceParameterSet::Enable_Bimodal_Placement
+				&& !DeviceParameterSet::Enable_Plane_Aligned_KV_Placement)) {
 			return;
 		}
 		auto it = swa_request_placement_.find(request->ID);
@@ -3729,6 +3747,154 @@ namespace SSD_Components
 				padSwaSuperpageTailIfNeeded(transaction->Stream_id, place);
 				releaseSwaDieReservation(place, reqId);
 			}
+			clearSwaRequestState(reqId);
+		}
+	}
+
+	void AddressMappingUnitPageLevel::padKvPlaneAlignedTail(stream_id_type stream_id,
+		const SwaRequestPlacement& place)
+	{
+		AddressMappingDomain* domain = domains[stream_id];
+		const unsigned int planeCount = domain->Plane_no;
+		const unsigned int tail = place.pagesTotal % planeCount;
+		if (tail == 0 || planeCount == 0 || place.pagesTotal == 0) {
+			return;
+		}
+		auto* fdp_mgr = dynamic_cast<FlashBlockManagerFDP*>(block_manager);
+		if (fdp_mgr == nullptr) {
+			return;
+		}
+		const unsigned int padPlanes = planeCount - tail;
+		for (unsigned int pi = 0; pi < padPlanes; pi++) {
+			const flash_plane_ID_type plane = domain->Plane_ids[(tail + pi) % planeCount];
+			NVM::FlashMemory::PhysicalPageAddress plane_address(
+				place.ChannelID, place.ChipID, place.DieID, plane, 0, 0);
+			fdp_mgr->InvalidateDataFrontierPageForSwaPadding(stream_id, 0, plane_address);
+			device_stats_.KV_SWA_Padding_Pages++;
+		}
+	}
+
+	void AddressMappingUnitPageLevel::planKvPlaneAlignedWrite(NVMTransactionFlashWR* transaction)
+	{
+		const io_request_id_type reqId = transaction->kvUserRequestId;
+		if (reqId.empty()) {
+			return;
+		}
+		AddressMappingDomain* domain = domains[transaction->Stream_id];
+		const unsigned int planeCount = domain->Plane_no;
+		const unsigned int channels = domain->Channel_no;
+		const unsigned int chips = domain->Chip_no;
+		const unsigned int diesPerChip = domain->Die_no;
+		const unsigned int totalDies = channels * chips * diesPerChip;
+		if (planeCount == 0 || totalDies == 0) {
+			return;
+		}
+		const LPA_type startLpa = transaction->kvStartLpa;
+		if (transaction->LPA < startLpa) {
+			PRINT_ERROR("I4a write LPA " << transaction->LPA << " is before request start LPA " << startLpa)
+		}
+		const unsigned int offset = static_cast<unsigned int>(transaction->LPA - startLpa);
+		const unsigned int superpage = offset / planeCount;
+		auto& place = swa_request_placement_[reqId];
+		if (place.pagesTotal == 0) {
+			place.pagesTotal = transaction->kvPagesTotal;
+			place.startLpa = startLpa;
+			if (place.pagesTotal == 0) {
+				PRINT_ERROR("I4a write missing kvPagesTotal on request " << reqId)
+			}
+		}
+		auto dieIt = place.superpageDie.find(superpage);
+		if (dieIt == place.superpageDie.end()) {
+			bool assigned = false;
+			SwaDieReservationKey chosen{};
+			for (unsigned int attempt = 0; attempt < totalDies; attempt++) {
+				const unsigned int k = (swa_global_die_rr_ + attempt) % totalDies;
+				const unsigned int chIndex = k % channels;
+				const unsigned int chipIndex = (k / channels) % chips;
+				const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
+				const SwaDieReservationKey candidate{
+					domain->Channel_ids[chIndex],
+					domain->Chip_ids[chipIndex],
+					domain->Die_ids[dieIndex]};
+				auto owner = swa_die_reserved_.find(candidate);
+				if (owner != swa_die_reserved_.end() && owner->second != reqId) {
+					continue;
+				}
+				chosen = candidate;
+				swa_die_reserved_[candidate] = reqId;
+				swa_global_die_rr_ = k + 1;
+				assigned = true;
+				break;
+			}
+			if (!assigned) {
+				/* More writes can be inside the FTL than there are dies.
+				 * Keep the round-robin die rather than aborting the run. */
+				const unsigned int k = swa_global_die_rr_ % totalDies;
+				const unsigned int chIndex = k % channels;
+				const unsigned int chipIndex = (k / channels) % chips;
+				const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
+				chosen = SwaDieReservationKey{
+					domain->Channel_ids[chIndex],
+					domain->Chip_ids[chipIndex],
+					domain->Die_ids[dieIndex]};
+				swa_global_die_rr_ = k + 1;
+			}
+			place.superpageDie[superpage] = chosen;
+			dieIt = place.superpageDie.find(superpage);
+		}
+		const SwaDieReservationKey& die = dieIt->second;
+		place.ChannelID = die.ChannelID;
+		place.ChipID = die.ChipID;
+		place.DieID = die.DieID;
+		place.dieKey = die;
+		place.dieReserved = true;
+		transaction->address.ChannelID = die.ChannelID;
+		transaction->address.ChipID = die.ChipID;
+		transaction->address.DieID = die.DieID;
+		transaction->address.PlaneID = domain->Plane_ids[offset % planeCount];
+		device_stats_.KV_SWA_Plane_Aligned_Writes++;
+	}
+
+	void AddressMappingUnitPageLevel::commitKvPlaneAlignedPagePlaced(NVMTransactionFlashWR* transaction)
+	{
+		const io_request_id_type reqId = transaction->kvUserRequestId;
+		if (reqId.empty()) {
+			return;
+		}
+		auto it = swa_request_placement_.find(reqId);
+		if (it == swa_request_placement_.end()) {
+			return;
+		}
+		SwaRequestPlacement& place = it->second;
+		AddressMappingDomain* domain = domains[transaction->Stream_id];
+		const unsigned int planeCount = domain->Plane_no;
+		if (planeCount == 0 || transaction->LPA < place.startLpa) {
+			return;
+		}
+		const unsigned int offset = static_cast<unsigned int>(transaction->LPA - place.startLpa);
+		const unsigned int superpage = offset / planeCount;
+		place.pagesPlaced++;
+		const unsigned int placed = ++place.superpagePlaced[superpage];
+		const unsigned int pagesInSuperpage = std::min(planeCount, place.pagesTotal - superpage * planeCount);
+		if (placed >= pagesInSuperpage) {
+			if (pagesInSuperpage < planeCount) {
+				auto dieIt = place.superpageDie.find(superpage);
+				if (dieIt != place.superpageDie.end()) {
+					place.ChannelID = dieIt->second.ChannelID;
+					place.ChipID = dieIt->second.ChipID;
+					place.DieID = dieIt->second.DieID;
+					padKvPlaneAlignedTail(transaction->Stream_id, place);
+				}
+			}
+			auto dieIt = place.superpageDie.find(superpage);
+			if (dieIt != place.superpageDie.end()) {
+				auto owner = swa_die_reserved_.find(dieIt->second);
+				if (owner != swa_die_reserved_.end() && owner->second == reqId) {
+					swa_die_reserved_.erase(owner);
+				}
+			}
+		}
+		if (place.pagesTotal > 0 && place.pagesPlaced >= place.pagesTotal) {
 			clearSwaRequestState(reqId);
 		}
 	}

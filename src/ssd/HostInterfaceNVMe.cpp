@@ -128,7 +128,8 @@ inline void InputStreamManagerNVMe::CompletionQueueHeadPointerUpdate(stream_id_t
 		UserRequest *request = stream->Completed_user_requests.front();
 		stream->Completed_user_requests.pop_front();
 		informHostRequestCompleted(stream_id, request);
-		if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement)
+		if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement
+				|| DeviceParameterSet::Enable_Plane_Aligned_KV_Placement)
 			&& host_interface->GetDataCacheManager() != nullptr) {
 			host_interface->GetDataCacheManager()->NotifyKvUserRequestCompleted(request);
 		}
@@ -263,7 +264,8 @@ void InputStreamManagerNVMe::CompleteRequestToHost(UserRequest *request)
 	}
 
 	informHostRequestCompleted(stream_id, request); //Completion queue is not full, so the device can DMA the completion queue entry to the host
-	if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement)
+	if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement
+			|| DeviceParameterSet::Enable_Plane_Aligned_KV_Placement)
 		&& host_interface->GetDataCacheManager() != nullptr) {
 		host_interface->GetDataCacheManager()->NotifyKvUserRequestCompleted(request);
 	}
@@ -583,10 +585,23 @@ void InputStreamManagerNVMe::segmentUserRequest(UserRequest *user_request)
 	}
 	if (!user_request->transactionList.empty()) {
 		const unsigned int page_total = static_cast<unsigned int>(user_request->transactionList.size());
+		LPA_type start_lpa = 0;
+		bool have_start = false;
+		for (NVMTransaction* tr : user_request->transactionList) {
+			auto* flash = dynamic_cast<NVMTransactionFlash*>(tr);
+			if (flash == nullptr) {
+				continue;
+			}
+			if (!have_start || flash->LPA < start_lpa) {
+				start_lpa = flash->LPA;
+				have_start = true;
+			}
+		}
 		for (NVMTransaction* tr : user_request->transactionList) {
 			tr->copyKvMetadataFromUserRequest(user_request);
 			if (user_request->type == UserRequestType::WRITE) {
 				tr->kvPagesTotal = page_total;
+				tr->kvStartLpa = start_lpa;
 			}
 		}
 	}

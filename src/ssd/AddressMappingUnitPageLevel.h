@@ -355,6 +355,9 @@ namespace SSD_Components
 			unsigned int pagesTotal = 0;
 			SwaDieReservationKey dieKey{};
 			bool dieReserved = false;
+			LPA_type startLpa = 0;
+			std::map<unsigned int, SwaDieReservationKey> superpageDie;
+			std::map<unsigned int, unsigned int> superpagePlaced;
 		};
 		std::unordered_map<io_request_id_type, SwaRequestPlacement> swa_request_placement_;
 		std::unordered_map<SwaDieReservationKey, io_request_id_type, SwaDieReservationKeyHash> swa_die_reserved_;
@@ -369,6 +372,9 @@ namespace SSD_Components
 		void applyKvSmallTierChipSelection(NVMTransactionFlashWR* transaction, const NVM::FlashMemory::PhysicalPageAddress& staticAddress);
 		void planKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction);
 		void commitKvLargeTierPagePlaced(NVMTransactionFlashWR* transaction);
+		void planKvPlaneAlignedWrite(NVMTransactionFlashWR* transaction);
+		void commitKvPlaneAlignedPagePlaced(NVMTransactionFlashWR* transaction);
+		void padKvPlaneAlignedTail(stream_id_type stream_id, const SwaRequestPlacement& place);
 		void releaseSwaDieReservation(const SwaRequestPlacement& place, io_request_id_type request_id);
 	};
 

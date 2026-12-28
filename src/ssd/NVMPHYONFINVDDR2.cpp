@@ -2,6 +2,7 @@
 #include <stdexcept>
 #include "../sim/Engine.h"
 #include "NVMPHYONFINVDDR2.h"
+#include "DeviceParameterSet.h"
 #include "Stats.h"
 #include "KvDieLog.h"
 
@@ -646,6 +647,16 @@ namespace SSD_Components {
 				if (chipBKE->No_of_active_dies == 0) {
 					if (chipBKE->WaitingReadTXCount == 0) {
 						chipBKE->Status = ChipStatus::IDLE;
+					} else {
+						chipBKE->Status = ChipStatus::WAIT_FOR_DATA_OUT;
+					}
+				} else if (DeviceParameterSet::Enable_Die_Interleaved_Read) {
+					/* A sibling die is still sensing. Stock leaves Status at
+					 * DATA_OUT after this transfer, which would hide the free
+					 * die from the TSU. Restore the sensing state so I4b can
+					 * issue the next read on the die that just finished. */
+					if (chipBKE->WaitingReadTXCount == 0) {
+						chipBKE->Status = ChipStatus::READING;
 					} else {
 						chipBKE->Status = ChipStatus::WAIT_FOR_DATA_OUT;
 					}

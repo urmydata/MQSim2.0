@@ -198,6 +198,16 @@ public:
 	static bool Enable_Deferred_TRIM;
 	static bool Enable_Proactive_ZeroCopy_Erase;
 	static bool Enable_Batch_Straggler_TSU;
+	/* Off matches stock 3b84152 issueCommandToChip: start at the queue-front
+	 * die and do not skip a die that is not free. On keeps the later die-skip. */
+	static bool Enable_Die_Skip_Issue;
+	/* I4a: place each KV block as 4-plane superpages, then round-robin dies.
+	 * Default off. Does not enable old I1 small-tier scatter. */
+	static bool Enable_Plane_Aligned_KV_Placement;
+	/* I4b: issue a read to a free die while a sibling die of the same chip
+	 * is still sensing. Channel command and data transfers stay serial.
+	 * Default off, which keeps the stock chip-status gate. */
+	static bool Enable_Die_Interleaved_Read;
 	static double Straggler_Completion_Ratio;
 	static unsigned int Straggler_Remaining_Pages;
 	static unsigned int Straggler_Max_Suspend_Count;
