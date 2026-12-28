@@ -34,6 +34,9 @@ SIZES = {
 
 ABLATIONS = {
     "B0": (False, False, False),
+    "I1": (True, False, False),
+    "I2": (False, True, False),
+    "I3": (False, False, True),
     "full": (True, True, True),
 }
 
