@@ -278,7 +278,16 @@ namespace SSD_Components
 		{
 			flash_die_ID_type tryDie = static_cast<flash_die_ID_type>((startDie + i) % die_no_per_chip);
 			const ChipDieKey tryKey{targetChannel, targetChipID, tryDie};
-			const bool dieFree = !skipBusyReadDie || _NVMController->IsDieAvailable(chip, tryDie);
+			const bool dieAvailable = _NVMController->IsDieAvailable(chip, tryDie);
+			const bool dieFree = !skipBusyReadDie || dieAvailable;
+			/* A non-idle chip can have one free die and one busy die. Issuing
+			 * a non-suspending command to the busy die is illegal. Stock never
+			 * reaches that state because it services only the queue-front die.
+			 * Skip the busy die when this command does not suspend it. */
+			if (!dieAvailable && !suspensionRequired
+				&& _NVMController->GetChipStatus(chip) != ChipStatus::IDLE) {
+				continue;
+			}
 			if (skipBusyReadDie && !dieFree) {
 				if (transactionType == Transaction_Type::WRITE && !suspensionRequired) {
 					continue;

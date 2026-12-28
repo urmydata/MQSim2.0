@@ -561,6 +561,21 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
         {
             return false;
         }
+        if (!DeviceParameterSet::Enable_Die_Skip_Issue && !batch_straggler_enabled_)
+        {
+            /* Stock 3b84152: suspend only when the queue-front die is suspendable. */
+            if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < writeReasonableSuspensionTimeForRead)
+            {
+                return false;
+            }
+            if (sourceQueue1 == nullptr || sourceQueue1->size() == 0
+                || !_NVMController->IsDieSuspendable(chip, sourceQueue1->front()->address.DieID))
+            {
+                return false;
+            }
+            suspensionRequired = true;
+            break;
+        }
         {
             /* H2: an unserviceable queue-front die must not block a later
              * ready read on a free or suspendable die. Applies to every ablation. */
@@ -601,6 +616,20 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
         if (!eraseSuspensionEnabled || _NVMController->HasSuspendedCommand(chip))
         {
             return false;
+        }
+        if (!DeviceParameterSet::Enable_Die_Skip_Issue && !batch_straggler_enabled_)
+        {
+            if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < eraseReasonableSuspensionTimeForRead)
+            {
+                return false;
+            }
+            if (sourceQueue1 == nullptr || sourceQueue1->size() == 0
+                || !_NVMController->IsDieSuspendable(chip, sourceQueue1->front()->address.DieID))
+            {
+                return false;
+            }
+            suspensionRequired = true;
+            break;
         }
         {
             NVMTransactionFlash* candidate = firstDieServiceableRead(
@@ -766,6 +795,16 @@ bool TSUPriorityOutOfOrder::serviceWriteTransaction(NVM::FlashMemory::FlashChip 
             return false;
         if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < eraseReasonableSuspensionTimeForWrite)
             return false;
+        if (!DeviceParameterSet::Enable_Die_Skip_Issue && !batch_straggler_enabled_)
+        {
+            if (sourceQueue1 == nullptr || sourceQueue1->size() == 0
+                || !_NVMController->IsDieSuspendable(chip, sourceQueue1->front()->address.DieID))
+            {
+                return false;
+            }
+            suspensionRequired = true;
+            break;
+        }
         {
             NVMTransactionFlash* candidate = firstDieServiceableWrite(
                 sourceQueue1, _NVMController, chip, true);
