@@ -65,7 +65,7 @@
 			<Straggler_Max_Suspend_Count>2</Straggler_Max_Suspend_Count>
 			<Straggler_Suspend_Threshold_ns>0</Straggler_Suspend_Threshold_ns>
 			<Straggler_Max_Consecutive_Promotions>8</Straggler_Max_Consecutive_Promotions>
-			<Write_Staging_SRAM_Capacity>1073741824</Write_Staging_SRAM_Capacity>
+			<Write_Staging_SRAM_Capacity>4294967295</Write_Staging_SRAM_Capacity>
 			<Write_Staging_SRAM_Bandwidth_MBps>8000</Write_Staging_SRAM_Bandwidth_MBps>
 			<Write_Staging_DRAM_Capacity>0</Write_Staging_DRAM_Capacity>
 			<Flash_Channel_Count>16</Flash_Channel_Count>

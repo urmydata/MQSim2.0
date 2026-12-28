@@ -25,14 +25,18 @@ from analyze_phase1 import (  # noqa: E402
     parse_chip_busy_pct,
 )
 
-# Measured on d0bb348 probes (ne_B0 / ec_B0):
-#   0.12 / 0.65  -> ~0.09% / ~0.15%
-#   14 / 45      -> ~0.71% / ~1.34%
-#   200 / 400    -> ~0.72% / ~1.32%
+# B0 mapping after the admission-cap fix, with write staging at the
+# 32-bit maximum (4294967295). Chip busy is mean_chip_busy_pct.
+#   NE 0.62 / EC 2.0  -> ~10.5% / ~10.3%
+#   NE 2.5  / EC 8.0  -> ~40.1% / ~40.3%
+#   NE 5.0  / EC 16.0 -> ~68.5% / ~69.0%
+# 1 GiB staging still capped NE above ~40% chip busy; 3 GiB capped NE
+# at time_scale 5.0 (host_admit p99 600 ms). The 32-bit maximum held
+# the NE 5.0 peak of 3683398144 bytes with cache_reject=0.
 SWEEP_POINTS = [
-    ("default_matrix_load", 0.12, 0.65),
-    ("compressed_mid_load", 14.0, 45.0),
-    ("compressed_high_load", 200.0, 400.0),
+    ("busy_10", 0.62, 2.0),
+    ("busy_40", 2.5, 8.0),
+    ("busy_70", 5.0, 16.0),
 ]
 
 CONFIGS = ("ne_B0", "ne_full", "ec_B0", "ec_full")
