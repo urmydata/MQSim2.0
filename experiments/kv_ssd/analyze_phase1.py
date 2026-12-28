@@ -441,9 +441,9 @@ def load_batch_meta(regime: str, generated: Path | None = None) -> dict[int, dic
     return rows
 
 
-def k_of_kplus1_sample(sorted_samples: list[int], k: int) -> int:
+def k_of_kplus1_sample(sorted_samples: list[int], k: int, rng: random.Random) -> int:
     """k-th order statistic (1-based) from k+1 i.i.d. samples."""
-    draw = sorted(random.choice(sorted_samples) for _ in range(k + 1))
+    draw = sorted(rng.choice(sorted_samples) for _ in range(k + 1))
     return draw[k - 1]
 
 
@@ -453,9 +453,11 @@ def ec_request_latency_mc(
     k: int,
     *,
     reps: int = 2000,
+    seed: str = "phase1-ec",
 ) -> list[int]:
     if not shard_read_samples:
         return []
+    rng = random.Random(seed)
     out: list[int] = []
     for _ in range(reps):
         # Pick a random request that had shard reads in the trace meta.
@@ -466,10 +468,10 @@ def ec_request_latency_mc(
         ]
         if not candidates:
             break
-        stripes = random.choice(candidates)
+        stripes = rng.choice(candidates)
         stripe_times: list[int] = []
         for _s in range(max(1, stripes)):
-            stripe_times.append(k_of_kplus1_sample(shard_read_samples, k))
+            stripe_times.append(k_of_kplus1_sample(shard_read_samples, k, rng))
         out.append(max(stripe_times))
     return out
 
@@ -512,7 +514,7 @@ def analyze_run(run_dir: Path, *, suite: dict | None = None) -> RunMetrics | Non
     ec_p99 = ec_p999 = None
     if regime == "ec" and read_lat:
         meta = load_batch_meta(regime, gen_root)
-        ec_lat = ec_request_latency_mc(read_lat, meta, k=10)
+        ec_lat = ec_request_latency_mc(read_lat, meta, k=10, seed=f"phase1-ec:{tag}")
         if ec_lat:
             ec_lat.sort()
             ec_p99 = percentile(ec_lat, 99)
@@ -807,7 +809,7 @@ def main() -> int:
         "",
         "Metrics are from MQSim batch CSVs (`kv_batches.csv`) and per-request READ "
         "latencies. EC regime adds Monte Carlo k-of-(k+1) synthesis (k=10, 2000 reps, "
-        "i.i.d. shard-0 READ distribution).",
+        "i.i.d. shard-0 READ distribution, RNG seed `phase1-ec:<tag>`).",
         "",
         "## Batch latency definition",
         "",
@@ -1162,13 +1164,21 @@ def main() -> int:
                                         f"{rec['gc']:.3f} | {rec['nand']:.3f} | {rec['post']:.3f} |"
                                     )
                             lines.append("")
-                            lines.append(
-                                "On this matrix the ~50 s ne_I1 tail is host admission delay: "
-                                "the worst reads share a burst arrival timestamp with hundreds "
-                                "to thousands of writes/TRIMs and are not fetched by NVMe until "
-                                "that backlog drains. After admission, FTL/NAND/GC/suspend are "
-                                "tens of milliseconds."
-                            )
+                            worst_recs = per_batch.get(worst_ids[0]) or [] if worst_ids else []
+                            worst = max(worst_recs, key=lambda r: r["e2e"]) if worst_recs else None
+                            if worst is not None:
+                                lines.append(
+                                    f"On this matrix the worst ne_I1 batch is {worst['e2e']:.2f} ms, "
+                                    f"of which host admission is {worst['admit']:.2f} ms. "
+                                    "The worst reads share a burst arrival timestamp with hundreds "
+                                    "to thousands of writes/TRIMs and are not fetched by NVMe until "
+                                    "that backlog drains. After admission, FTL/NAND/GC/suspend are "
+                                    "milliseconds."
+                                )
+                            else:
+                                lines.append(
+                                    "Worst-batch stage rows were unavailable; see kv_stages.csv."
+                                )
                             lines.append("")
 
     sweep_md = GENERATED / "sweep_results.md"
@@ -1217,10 +1227,76 @@ def main() -> int:
 
     b0_ne = next((m for m in metrics if m.regime == "ne" and m.ablation == "B0"), None)
     full_ne = next((m for m in metrics if m.regime == "ne" and m.ablation == "full"), None)
-    if b0_ne and full_ne and not math.isnan(b0_ne.batch_p99_ns):
-        imp = (b0_ne.batch_p99_ns - full_ne.batch_p99_ns) / b0_ne.batch_p99_ns * 100
+    b0_ec = next((m for m in metrics if m.regime == "ec" and m.ablation == "B0"), None)
+    full_ec = next((m for m in metrics if m.regime == "ec" and m.ablation == "full"), None)
+    if b0_ne and full_ne and not math.isnan(b0_ne.batch_p99_ns) and b0_ne.batch_p99_ns > 0:
+        def pct_imp(base, cur):
+            if base is None or cur is None or base <= 0 or (isinstance(base, float) and math.isnan(base)):
+                return float("nan")
+            return (base - cur) / base * 100.0
+
+        def pct_rise(base, cur):
+            if base is None or cur is None or base <= 0:
+                return float("nan")
+            return (cur - base) / base * 100.0
+
+        p99_imp = pct_imp(b0_ne.batch_p99_ns, full_ne.batch_p99_ns)
+        p999_imp = pct_imp(b0_ne.batch_p999_ns, full_ne.batch_p999_ns)
+        ec_imp = float("nan")
+        if b0_ec and full_ec and b0_ec.ec_p99_ns and full_ec.ec_p99_ns:
+            ec_imp = pct_imp(b0_ec.ec_p99_ns, full_ec.ec_p99_ns)
+        bw_drop_ne = pct_rise(b0_ne.effective_read_mbps, full_ne.effective_read_mbps)
+        # pct_rise(base, cur) is (cur-base)/base; BW drop is the opposite sign.
+        if not math.isnan(bw_drop_ne):
+            bw_drop_ne = -bw_drop_ne
+        waf_ne = pct_rise(b0_ne.waf, full_ne.waf)
+        waf_ec = float("nan")
+        bw_drop_ec = float("nan")
+        if b0_ec and full_ec:
+            waf_ec = pct_rise(b0_ec.waf, full_ec.waf)
+            if b0_ec.effective_read_mbps and full_ec.effective_read_mbps and b0_ec.effective_read_mbps > 0:
+                bw_drop_ec = (
+                    (b0_ec.effective_read_mbps - full_ec.effective_read_mbps)
+                    / b0_ec.effective_read_mbps
+                    * 100.0
+                )
+        chris = evaluate_go_nogo(metrics)
         lines.append(
-            f"NE full vs B0 batch p99 delta: **{imp:+.1f}%** "
+            "Chris criteria vs B0 (positive latency delta = improvement): "
+            "GO if NE batch p99 ≥15% and p99.9 ≥10% better, EC k-of-(k+1) p99 ≥10% better, "
+            "BW drop ≤5%, WAF rise ≤5%; NO_GO if NE p99 <5% better or WAF +15% or BW −10%; "
+            "otherwise CONDITIONAL_PIVOT."
+        )
+        lines.append("")
+        lines.append("| Metric | B0 | full | delta |")
+        lines.append("|---|---:|---:|---:|")
+        lines.append(
+            f"| NE batch p99 | {b0_ne.batch_p99_ns/1e6:.2f} ms | {full_ne.batch_p99_ns/1e6:.2f} ms | {p99_imp:+.1f}% |"
+        )
+        lines.append(
+            f"| NE batch p99.9 | {b0_ne.batch_p999_ns/1e6:.2f} ms | {full_ne.batch_p999_ns/1e6:.2f} ms | {p999_imp:+.1f}% |"
+        )
+        if b0_ec and full_ec and b0_ec.ec_p99_ns and full_ec.ec_p99_ns:
+            lines.append(
+                f"| EC k-of-(k+1) p99 | {b0_ec.ec_p99_ns/1e6:.2f} ms | {full_ec.ec_p99_ns/1e6:.2f} ms | {ec_imp:+.1f}% |"
+            )
+        lines.append(
+            f"| NE read BW | {b0_ne.effective_read_mbps:.3f} MB/s | {full_ne.effective_read_mbps:.3f} MB/s | drop {bw_drop_ne:+.1f}% |"
+        )
+        if b0_ec and full_ec:
+            lines.append(
+                f"| EC read BW | {b0_ec.effective_read_mbps:.3f} MB/s | {full_ec.effective_read_mbps:.3f} MB/s | drop {bw_drop_ec:+.1f}% |"
+            )
+        lines.append(f"| NE WAF | {b0_ne.waf:.3f} | {full_ne.waf:.3f} | {waf_ne:+.1f}% |")
+        if b0_ec and full_ec:
+            lines.append(f"| EC WAF | {b0_ec.waf:.3f} | {full_ec.waf:.3f} | {waf_ec:+.1f}% |")
+        lines.append("")
+        lines.append(
+            f"Chris comparison on these numbers (independent of the 5 s harness gate): **{chris}**."
+        )
+        lines.append("")
+        lines.append(
+            f"NE full vs B0 batch p99 delta: **{p99_imp:+.1f}%** "
             f"(positive = improvement)."
         )
         lines.append("")
