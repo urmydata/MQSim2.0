@@ -94,6 +94,7 @@ def summarize(run: Path) -> dict:
     out = {
         "run": str(run),
         "commit": stamp.get("git_commit"),
+        "ablation": stamp.get("ablation"),
         "size": stamp.get("size"),
         "qd": stamp.get("qd"),
         "occupancy": stamp.get("occupancy"),

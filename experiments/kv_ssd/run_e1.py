@@ -32,14 +32,21 @@ SIZES = {
 }
 
 
-def render_ssd(layout: Path, per_request: bool) -> str:
+ABLATIONS = {
+    "B0": (False, False, False),
+    "full": (True, True, True),
+}
+
+
+def render_ssd(layout: Path, per_request: bool, ablation: str) -> str:
+    bimodal, straggler, idea3 = ABLATIONS[ablation]
     text = CONFIG.read_text()
     repl = {
-        "{{ENABLE_BIMODAL_PLACEMENT}}": "false",
-        "{{ENABLE_BATCH_STRAGGLER_TSU}}": "false",
-        "{{ENABLE_DEFERRED_TRIM}}": "false",
-        "{{ENABLE_PROACTIVE_ZEROCOPY_ERASE}}": "false",
-        "{{ENABLE_PERSISTENT_FDP}}": "false",
+        "{{ENABLE_BIMODAL_PLACEMENT}}": "true" if bimodal else "false",
+        "{{ENABLE_BATCH_STRAGGLER_TSU}}": "true" if straggler else "false",
+        "{{ENABLE_DEFERRED_TRIM}}": "true" if idea3 else "false",
+        "{{ENABLE_PROACTIVE_ZEROCOPY_ERASE}}": "true" if idea3 else "false",
+        "{{ENABLE_PERSISTENT_FDP}}": "true" if idea3 else "false",
         "{{ENABLED_PRECONDITIONING}}": "true",
         "{{PRECONDITIONING_LAYOUT_FILE}}": str(layout.resolve()),
     }
@@ -107,6 +114,7 @@ def main() -> None:
     ap.add_argument("--read-pct", type=int, default=100)
     ap.add_argument("--working-set", type=int, default=30,
                     help="Percent of the device address range. 30 stays inside mapped CSA LPAs.")
+    ap.add_argument("--ablation", choices=sorted(ABLATIONS), default="B0")
     ap.add_argument("--die-log", action="store_true")
     ap.add_argument("--timeout", type=int, default=7200)
     args = ap.parse_args()
@@ -114,7 +122,7 @@ def main() -> None:
     if not args.layout.is_file():
         raise SystemExit(f"missing layout {args.layout}")
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "ssdconfig.xml").write_text(render_ssd(args.layout, per_request=True))
+    (args.out / "ssdconfig.xml").write_text(render_ssd(args.layout, per_request=True, ablation=args.ablation))
     (args.out / "workload.xml").write_text(
         render_workload(SIZES[args.size], args.qd, args.requests, args.occupancy, args.read_pct, args.working_set)
     )
@@ -129,7 +137,7 @@ def main() -> None:
         "read_pct": args.read_pct,
         "working_set": args.working_set,
         "layout": str(args.layout.resolve()),
-        "ablation": "B0",
+        "ablation": args.ablation,
         "regime": "ne",
     }
     (args.out / "run_stamp.json").write_text(json.dumps(stamp, indent=2) + "\n")
