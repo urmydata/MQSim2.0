@@ -230,6 +230,14 @@ namespace SSD_Components
 		indexQueue(sourceQueue2);
 
 		const bool dieSkip = DeviceParameterSet::Enable_Die_Skip_Issue;
+		/* Stock issue starts at the queue-front die and will send to a busy
+		 * die. That is safe only while the chip is idle. I4b issues while a
+		 * sibling die is still sensing, so a busy die must be skipped even
+		 * when Enable_Die_Skip_Issue is off. */
+		const bool skipBusyReadDie = dieSkip
+			|| (DeviceParameterSet::Enable_Die_Interleaved_Read
+				&& transactionType == Transaction_Type::READ
+				&& _NVMController->GetChipStatus(chip) != ChipStatus::IDLE);
 		flash_die_ID_type startDie = 0;
 		if (!dieSkip) {
 			/* Stock 3b84152: the queue-front die, even if that transaction is not ready. */
@@ -270,8 +278,8 @@ namespace SSD_Components
 		{
 			flash_die_ID_type tryDie = static_cast<flash_die_ID_type>((startDie + i) % die_no_per_chip);
 			const ChipDieKey tryKey{targetChannel, targetChipID, tryDie};
-			const bool dieFree = !dieSkip || _NVMController->IsDieAvailable(chip, tryDie);
-			if (dieSkip && !dieFree) {
+			const bool dieFree = !skipBusyReadDie || _NVMController->IsDieAvailable(chip, tryDie);
+			if (skipBusyReadDie && !dieFree) {
 				if (transactionType == Transaction_Type::WRITE && !suspensionRequired) {
 					continue;
 				}
@@ -320,7 +328,7 @@ namespace SSD_Components
 				{
 					if (!(planeVector & (1u << tr->address.PlaneID)))
 					{
-						tr->suspendRequired = dieSkip ? (suspensionRequired && !dieFree) : suspensionRequired;
+						tr->suspendRequired = skipBusyReadDie ? (suspensionRequired && !dieFree) : suspensionRequired;
 						planeVector |= 1u << tr->address.PlaneID;
 						dispatch_slots.push_back(tr);
 						DEBUG(issueCntr++ << ": " << Simulator->Time() << " Issueing Transaction - Type:" << TRTOSTR(tr) << ", PPA:" << tr->PPA << ", LPA:" << tr->LPA << ", Channel: " << tr->address.ChannelID << ", Chip: " << tr->address.ChipID);

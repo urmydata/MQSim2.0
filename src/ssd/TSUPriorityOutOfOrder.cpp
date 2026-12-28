@@ -636,6 +636,15 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
             suspensionRequired = !_NVMController->IsDieAvailable(chip, candidate->address.DieID);
         }
         break;
+    case ChipStatus::READING:
+    case ChipStatus::WAIT_FOR_DATA_OUT:
+        /* I4b: a sibling die may still be sensing or waiting for data-out.
+         * Issue only to a free die. The channel is idle here because the
+         * TSU services a chip only after the channel-idle signal. */
+        if (!DeviceParameterSet::Enable_Die_Interleaved_Read) {
+            return false;
+        }
+        break;
     default:
         return false;
     }

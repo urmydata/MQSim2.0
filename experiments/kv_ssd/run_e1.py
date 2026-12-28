@@ -33,17 +33,18 @@ SIZES = {
 
 
 ABLATIONS = {
-    "B0": (False, False, False, False),
-    "I1": (True, False, False, False),
-    "I2": (False, True, False, False),
-    "I3": (False, False, True, False),
-    "I4a": (False, False, False, True),
-    "full": (True, True, True, False),
+    "B0": (False, False, False, False, False),
+    "I1": (True, False, False, False, False),
+    "I2": (False, True, False, False, False),
+    "I3": (False, False, True, False, False),
+    "I4a": (False, False, False, True, False),
+    "I4a+I4b": (False, False, False, True, True),
+    "full": (True, True, True, False, False),
 }
 
 
 def render_ssd(layout: Path, per_request: bool, ablation: str) -> str:
-    bimodal, straggler, idea3, plane_aligned = ABLATIONS[ablation]
+    bimodal, straggler, idea3, plane_aligned, die_interleaved = ABLATIONS[ablation]
     text = CONFIG.read_text()
     repl = {
         "{{ENABLE_BIMODAL_PLACEMENT}}": "true" if bimodal else "false",
@@ -52,6 +53,7 @@ def render_ssd(layout: Path, per_request: bool, ablation: str) -> str:
         "{{ENABLE_PROACTIVE_ZEROCOPY_ERASE}}": "true" if idea3 else "false",
         "{{ENABLE_PERSISTENT_FDP}}": "true" if idea3 else "false",
         "{{ENABLE_PLANE_ALIGNED_KV}}": "true" if plane_aligned else "false",
+        "{{ENABLE_DIE_INTERLEAVED_READ}}": "true" if die_interleaved else "false",
         "{{ENABLED_PRECONDITIONING}}": "true",
         "{{PRECONDITIONING_LAYOUT_FILE}}": str(layout.resolve()),
     }

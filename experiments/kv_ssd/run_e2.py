@@ -86,13 +86,14 @@ def write_size_layout(path: Path, size: str) -> None:
             start += pages
 
 
-def build_jobs(root: Path, ablations: list[str], modes: list[str]) -> list[dict]:
+def build_jobs(root: Path, ablations: list[str], modes: list[str], sizes: list[str] | None = None) -> list[dict]:
     jobs = []
-    for size in SIZES:
+    sizes = sizes or list(SIZES)
+    for size in sizes:
         write_size_layout(root / "layouts" / f"{size}.txt", size)
     for ablation in ablations:
         for mode in modes:
-            for size in SIZES:
+            for size in sizes:
                 for qd in QDS:
                     name = f"{ablation}_{mode}_{size}_qd{qd}"
                     jobs.append({
@@ -115,7 +116,8 @@ def build_jobs(root: Path, ablations: list[str], modes: list[str]) -> list[dict]
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", type=Path, default=Path("/tmp/e2_matrix"))
-    ap.add_argument("--ablation", action="append", choices=("B0", "I4a", "full"))
+    ap.add_argument("--ablation", action="append", choices=("B0", "I4a", "I4a+I4b", "full"))
+    ap.add_argument("--size", action="append", choices=SIZES)
     ap.add_argument("--mode", action="append", choices=("read", "mix"))
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--stock-parity", action="store_true")
@@ -143,7 +145,7 @@ def main() -> None:
                 "mqsim": str(binary),
                 "layout": "",
             })
-    jobs.extend(build_jobs(args.root, ablations, modes))
+    jobs.extend(build_jobs(args.root, ablations, modes, args.size))
 
     # run_e1 requires the layout file to exist. An empty layout path is the
     # parity case: write the config with an empty Preconditioning_Layout_File.
@@ -175,6 +177,7 @@ def run_nolayout(job: dict) -> dict:
     repl = {
         "{{ENABLE_BIMODAL_PLACEMENT}}": "false",
         "{{ENABLE_PLANE_ALIGNED_KV}}": "false",
+        "{{ENABLE_DIE_INTERLEAVED_READ}}": "false",
         "{{ENABLE_BATCH_STRAGGLER_TSU}}": "false",
         "{{ENABLE_DEFERRED_TRIM}}": "false",
         "{{ENABLE_PROACTIVE_ZEROCOPY_ERASE}}": "false",

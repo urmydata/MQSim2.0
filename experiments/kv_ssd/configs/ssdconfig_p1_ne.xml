@@ -61,6 +61,7 @@
 			<Enable_Batch_Straggler_TSU>{{ENABLE_BATCH_STRAGGLER_TSU}}</Enable_Batch_Straggler_TSU>
 			<Enable_Die_Skip_Issue>false</Enable_Die_Skip_Issue>
 			<Enable_Plane_Aligned_KV_Placement>{{ENABLE_PLANE_ALIGNED_KV}}</Enable_Plane_Aligned_KV_Placement>
+			<Enable_Die_Interleaved_Read>{{ENABLE_DIE_INTERLEAVED_READ}}</Enable_Die_Interleaved_Read>
 			<Enable_Lazy_FDP_Write_Frontiers>false</Enable_Lazy_FDP_Write_Frontiers>
 			<Straggler_Completion_Ratio>0.85</Straggler_Completion_Ratio>
 			<Straggler_Remaining_Pages>2</Straggler_Remaining_Pages>
