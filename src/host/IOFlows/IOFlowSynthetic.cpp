@@ -1,5 +1,6 @@
 #include <math.h>
 
+#include <cstdlib>
 #include <stdexcept>
 
 #include "../../sim/Engine.h"
@@ -286,11 +287,23 @@ IOFlowSynthetic::IOFlowSynthetic(
 
 		HostIORequest* request = new HostIORequest;
 
-		if (random_request_type_generator->Uniform(0, 1) <= read_ratio) {
+		/* Default path is unchanged: a non-read is a write. MQSIM_KV_EVICT_TRIM=1
+		 * splits the non-read half into writes and TRIMs, and keeps reads in the
+		 * lower half of the working set so a background deallocate cannot turn a
+		 * measured read into an unmapped allocate. Unset, this branch is idle. */
+		const char* evict_trim = std::getenv("MQSIM_KV_EVICT_TRIM");
+		const bool evict_trim_on = evict_trim != nullptr && evict_trim[0] == '1' && evict_trim[1] == '\0';
+		const double type_draw = random_request_type_generator->Uniform(0, 1);
+
+		if (type_draw <= read_ratio) {
 
 			request->Type = Host_IO_Request_Type::READ;
 
 			STAT_generated_read_request_count++;
+
+		} else if (evict_trim_on && type_draw > read_ratio + (1.0 - read_ratio) / 2.0) {
+
+			request->Type = Host_IO_Request_Type::TRIM;
 
 		} else {
 
@@ -438,6 +451,33 @@ IOFlowSynthetic::IOFlowSynthetic(
 
 			request->Start_LBA -= request->Start_LBA % alignment_value;
 
+		}
+
+		if (evict_trim_on) {
+			const LHA_type span = end_lsa_on_device - start_lsa_on_device;
+			LHA_type mid = start_lsa_on_device + span / 2;
+			if (generate_aligned_addresses && alignment_value > 0) {
+				mid -= mid % alignment_value;
+			}
+			LHA_type lo = start_lsa_on_device;
+			LHA_type hi = mid;
+			if (request->Type != Host_IO_Request_Type::READ) {
+				lo = mid;
+				hi = end_lsa_on_device;
+			}
+			if (hi > lo + request->LBA_count) {
+				const LHA_type width = hi - lo - request->LBA_count;
+				request->Start_LBA = lo + ((request->Start_LBA - start_lsa_on_device) % width);
+				if (generate_aligned_addresses && alignment_value > 0) {
+					request->Start_LBA -= request->Start_LBA % alignment_value;
+				}
+				if (request->Start_LBA < lo) {
+					request->Start_LBA = lo;
+				}
+				if (request->Start_LBA + request->LBA_count > hi) {
+					request->Start_LBA = lo;
+				}
+			}
 		}
 
 		STAT_generated_request_count++;

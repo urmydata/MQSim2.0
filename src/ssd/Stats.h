@@ -183,6 +183,22 @@ namespace SSD_Components
 		// the report shows it.
 		unsigned long GC_page_copies_with_unknown_ruh = 0;
 
+		unsigned long KV_SWA_Padding_Pages = 0;
+		unsigned long KV_SWA_Plane_Aligned_Writes = 0;
+		unsigned long KV_Bimodal_Small_Tier_Placements = 0;
+		unsigned long KV_Bimodal_Large_Tier_Placements = 0;
+		unsigned long KV_Proactive_ZeroCopy_Erases = 0;
+		unsigned long KV_Deferred_Trim_Enqueued = 0;
+		unsigned long KV_Deferred_Trim_Applied = 0;
+		unsigned long KV_Deferred_Trim_Superseded = 0;
+		unsigned long KV_Trim_Invalidate_Calls = 0;
+		unsigned long KV_Trim_GcLock_Hits = 0;
+		unsigned long KV_Trim_GcLock_Dropped = 0;
+		unsigned long KV_Straggler_Page_Promotions = 0;
+		unsigned long KV_Straggler_Suspend_Issued = 0;
+		unsigned long KV_Straggler_Suspend_Capped = 0;
+		unsigned long KV_Straggler_Starvation_Cap_Hits = 0;
+
 		// One copied page, counted once, in both the total and its handle's bucket.
 		// Both GC execution paths call this instead of incrementing the total
 		// directly, so the per-handle values plus the two counters above always sum

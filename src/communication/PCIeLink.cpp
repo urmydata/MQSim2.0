@@ -2,6 +2,7 @@
 #include "../sim/Engine.h"
 #include "PCIeLink.h"
 #include "PCIeMessage.h"
+#include "../ssd/AdmissionStats.h"
 
 namespace Communication_Components
 {
@@ -34,6 +35,7 @@ namespace Communication_Components
 		switch (message->Destination) {
 			case PCIe_Destination_Type::HOST://Message from SSD device to the host
 				Message_buffer_toward_root_complex.push(message);
+				AdmissionStats::NotePcie(false, (unsigned)Message_buffer_toward_root_complex.size());
 				if (Message_buffer_toward_root_complex.size() > 1) {//There are active transfers
 					return;
 				}
@@ -41,6 +43,7 @@ namespace Communication_Components
 				break;
 			case PCIe_Destination_Type::DEVICE://Message from Host to the SSD device
 				Message_buffer_toward_ssd_device.push(message);
+				AdmissionStats::NotePcie(true, (unsigned)Message_buffer_toward_ssd_device.size());
 				if (Message_buffer_toward_ssd_device.size() > 1) {
 					return;
 				}

@@ -3,6 +3,8 @@
 #include "../../utils/StringTools.h"
 #include "../../utils/DistributionTypes.h"
 #include "../../sim/Engine.h"
+#include <algorithm>
+#include <cctype>
 
 namespace Host_Components
 {
@@ -45,7 +47,8 @@ IOFlowTraceBased::IOFlowTraceBased(const sim_object_id_type &name, uint16_t flow
 		host_completion_check_mode,
 		host_completion_check_delay,
 		host_request_submission_delay),
-	percentage_to_be_simulated(percentage_to_be_simulated), trace_file_path(trace_file_path), total_replay_no(total_replay_count), total_requests_in_file(0), time_offset(0)
+	percentage_to_be_simulated(percentage_to_be_simulated), trace_file_path(trace_file_path), total_replay_no(total_replay_count),
+	replay_counter(0), total_requests_in_file(0), time_offset(0)
 {
 	if (percentage_to_be_simulated > 100)
 	{
@@ -54,8 +57,107 @@ IOFlowTraceBased::IOFlowTraceBased(const sim_object_id_type &name, uint16_t flow
 	}
 }
 
+void IOFlowTraceBased::ConfigureKvTraceFlow(const std::string& sidecar_path, bool enable_batch_logging, const std::string& batch_log_path)
+{
+	sidecar_file_path_ = sidecar_path;
+	enable_batch_logging_ = enable_batch_logging;
+	batch_log_path_ = batch_log_path;
+}
+
+SSD_Components::KvSizeClass IOFlowTraceBased::ParseSizeClass(const std::string& token)
+{
+	std::string u = token;
+	while (!u.empty() && std::isspace(static_cast<unsigned char>(u.front()))) {
+		u.erase(u.begin());
+	}
+	while (!u.empty() && std::isspace(static_cast<unsigned char>(u.back()))) {
+		u.pop_back();
+	}
+	std::transform(u.begin(), u.end(), u.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+	if (u == "CSA") {
+		return SSD_Components::KvSizeClass::CSA;
+	}
+	if (u == "SWA") {
+		return SSD_Components::KvSizeClass::SWA;
+	}
+	if (u == "OTHER") {
+		return SSD_Components::KvSizeClass::OTHER;
+	}
+	PRINT_ERROR("Invalid sizeClass in sidecar: " << token)
+	return SSD_Components::KvSizeClass::OTHER;
+}
+
+void IOFlowTraceBased::LoadSidecar()
+{
+	if (sidecar_file_path_.empty()) {
+		return;
+	}
+	std::ifstream side(sidecar_file_path_);
+	if (!side.is_open()) {
+		PRINT_ERROR("Cannot open sidecar file: " << sidecar_file_path_)
+	}
+	std::string line;
+	while (std::getline(side, line)) {
+		Utils::HelperFunctions::RemoveCr(line);
+		if (line.empty() || line[0] == '#') {
+			continue;
+		}
+		std::vector<std::string> cols;
+		Utils::HelperFunctions::Tokenize(line, ASCIILineDelimiter, cols);
+		if (cols.size() < 3) {
+			PRINT_ERROR("Sidecar row must have at least 3 columns: " << line)
+		}
+		KvSidecarRow row;
+		row.batchId = std::strtoull(cols[0].c_str(), nullptr, 10);
+		row.sizeClass = ParseSizeClass(cols[1]);
+		row.fdpRuh = static_cast<uint16_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+		if (row.fdpRuh > 9 && row.fdpRuh != 65535) {
+			PRINT_ERROR("Sidecar fdpRuh out of range: " << row.fdpRuh)
+		}
+		sidecar_rows_.push_back(row);
+		if (row.batchId > max_batch_id_) {
+			max_batch_id_ = row.batchId;
+		}
+		if (row.batchId != 0) {
+			batch_expected_base_[row.batchId]++;
+			batch_expected_[row.batchId]++;
+		}
+	}
+	if (sidecar_rows_.size() != total_requests_in_file) {
+		PRINT_ERROR("Sidecar line count " << sidecar_rows_.size() << " != trace line count " << total_requests_in_file)
+	}
+}
+
+void IOFlowTraceBased::OpenBatchLogs()
+{
+	if (!enable_batch_logging_) {
+		return;
+	}
+	const std::string prefix = batch_log_path_.empty()
+		? (logging_file_path.empty() ? "mqsim" : logging_file_path)
+		: batch_log_path_;
+	const std::string req_path = prefix + ".flow" + std::to_string(flow_id) + ".kv_requests.csv";
+	const std::string bat_path = prefix + ".flow" + std::to_string(flow_id) + ".kv_batches.csv";
+	kv_request_log_.open(req_path);
+	kv_batch_log_.open(bat_path);
+	if (!kv_request_log_.is_open() || !kv_batch_log_.is_open()) {
+		PRINT_ERROR("Cannot open KV batch logs under prefix " << prefix)
+	}
+	kv_request_log_ << "flow_id,seq,batch_id,op,size_class,fdp_ruh,lba,sectors,arrival_ns,enqueue_ns,completion_ns,device_response_ns,end_to_end_ns\n";
+	kv_batch_log_ << "flow_id,batch_id,expected_requests,completed_requests,read_requests,write_requests,trim_requests,first_arrival_ns,last_completion_ns,batch_latency_ns,complete\n";
+}
+
 IOFlowTraceBased::~IOFlowTraceBased()
 {
+	FlushIncompleteBatches();
+	if (kv_request_log_.is_open()) {
+		kv_request_log_.flush();
+		kv_request_log_.close();
+	}
+	if (kv_batch_log_.is_open()) {
+		kv_batch_log_.flush();
+		kv_batch_log_.close();
+	}
 	if (trace_file.is_open()) {
 		trace_file.close();
 	}
@@ -139,14 +241,168 @@ HostIORequest *IOFlowTraceBased::GenerateNextRequest()
 		request->Start_LBA = start_lsa_on_device + request->Start_LBA % (end_lsa_on_device - start_lsa_on_device);
 	}
 
-	request->Arrival_time = time_offset + Simulator->Time();
+	/* GENERATE_REQUEST events are scheduled at (time_offset + trace_ts). When this
+	 * handler runs, Simulator->Time() is already that absolute instant — adding
+	 * time_offset again double-counts on trace replay and makes completion_ns <
+	 * arrival_ns (unsigned end_to_end wrap). */
+	request->Arrival_time = Simulator->Time();
 	STAT_generated_request_count++;
+
+	if (!sidecar_rows_.empty()) {
+		if (sidecar_index_ >= sidecar_rows_.size()) {
+			PRINT_ERROR("Sidecar exhausted before trace at request " << STAT_generated_request_count)
+		}
+		const KvSidecarRow& row = sidecar_rows_[sidecar_index_++];
+		if (row.batchId == 0) {
+			request->kvBatchId = 0;
+		} else {
+			request->kvBatchId = row.batchId + static_cast<uint64_t>(replay_counter) * (max_batch_id_ + 1);
+			/* Replay offsets the sidecar batch id. Expected counts were loaded
+			 * only for the first pass, so later relays never reached done==expected
+			 * and were omitted from kv_batches.csv. Register the offset id from
+			 * the first-pass count the first time that batch is seen. */
+			if (batch_expected_.find(request->kvBatchId) == batch_expected_.end()
+				&& batch_completed_.find(request->kvBatchId) == batch_completed_.end()) {
+				batch_expected_[request->kvBatchId] = batch_expected_base_[row.batchId];
+			}
+		}
+		request->kvSizeClass = row.sizeClass;
+		request->kvHintPresent = false;
+		if (row.fdpRuh != 65535 && request->Type == Host_IO_Request_Type::WRITE) {
+			request->Placement_Identifier.placementHandle = row.fdpRuh;
+			request->Placement_Identifier.Reclaim_Group_Identifier = 0;
+			request->kvHintPresent = true;
+		}
+	}
+	UpdateBatchOnRequest(request);
 
 	return request;
 }
 
+void IOFlowTraceBased::LogKvRequestRow(const HostIORequest* request, sim_time_type device_response_ns, sim_time_type end_to_end_ns)
+{
+	if (!enable_batch_logging_ || !kv_request_log_.is_open()) {
+		return;
+	}
+	const char* op = "WRITE";
+	if (request->Type == Host_IO_Request_Type::READ) {
+		op = "READ";
+	} else if (request->Type == Host_IO_Request_Type::TRIM) {
+		op = "TRIM";
+	}
+	const char* sc = "OTHER";
+	switch (request->kvSizeClass) {
+	case SSD_Components::KvSizeClass::CSA: sc = "CSA"; break;
+	case SSD_Components::KvSizeClass::SWA: sc = "SWA"; break;
+	default: break;
+	}
+	const unsigned fdp = request->kvHintPresent ? request->Placement_Identifier.placementHandle : 65535u;
+	kv_request_log_ << flow_id << "," << kv_request_seq_++ << "," << request->kvBatchId << ","
+		<< op << "," << sc << "," << fdp << ","
+		<< request->Start_LBA << "," << request->LBA_count << ","
+		<< request->Arrival_time << "," << request->Enqueue_time << ","
+		<< Simulator->Time() << "," << device_response_ns << "," << end_to_end_ns << "\n";
+}
+
+void IOFlowTraceBased::UpdateBatchOnRequest(const HostIORequest* request)
+{
+	if (!enable_batch_logging_) {
+		return;
+	}
+	const uint64_t bid = request->kvBatchId;
+	if (bid == 0) {
+		return;
+	}
+	if (batch_first_arrival_.find(bid) == batch_first_arrival_.end()) {
+		batch_first_arrival_[bid] = request->Arrival_time;
+	} else if (request->Arrival_time < batch_first_arrival_[bid]) {
+		batch_first_arrival_[bid] = request->Arrival_time;
+	}
+	if (request->Type == Host_IO_Request_Type::READ) {
+		batch_read_[bid]++;
+	} else if (request->Type == Host_IO_Request_Type::WRITE) {
+		batch_write_[bid]++;
+	} else {
+		batch_trim_[bid]++;
+	}
+}
+
+void IOFlowTraceBased::UpdateBatchOnCompletion(const HostIORequest* request, sim_time_type completion_ns)
+{
+	if (!enable_batch_logging_) {
+		return;
+	}
+	const uint64_t bid = request->kvBatchId;
+	if (bid == 0) {
+		return;
+	}
+	batch_last_completion_[bid] = completion_ns;
+	const unsigned done = ++batch_completed_[bid];
+	const unsigned expected = batch_expected_.count(bid) ? batch_expected_[bid] : 0;
+	if (expected > 0 && done == expected) {
+		if (completion_ns < batch_first_arrival_[bid]) {
+			PRINT_ERROR("KV batch latency underflow: batch " << bid
+				<< " completion " << completion_ns
+				<< " < first arrival " << batch_first_arrival_[bid])
+		}
+		const sim_time_type lat = completion_ns - batch_first_arrival_[bid];
+		if (lat >= (1ULL << 62)) {
+			PRINT_ERROR("KV batch latency wrap: batch " << bid << " latency_ns=" << lat)
+		}
+		kv_batch_log_ << flow_id << "," << bid << "," << expected << "," << done << ","
+			<< batch_read_[bid] << "," << batch_write_[bid] << "," << batch_trim_[bid] << ","
+			<< batch_first_arrival_[bid] << "," << completion_ns << "," << lat << ",1\n";
+		batch_expected_.erase(bid);
+		batch_completed_.erase(bid);
+		batch_read_.erase(bid);
+		batch_write_.erase(bid);
+		batch_trim_.erase(bid);
+		batch_first_arrival_.erase(bid);
+		batch_last_completion_.erase(bid);
+	}
+}
+
+void IOFlowTraceBased::FlushIncompleteBatches()
+{
+	if (!enable_batch_logging_ || !kv_batch_log_.is_open()) {
+		return;
+	}
+	for (const auto& p : batch_expected_) {
+		const uint64_t bid = p.first;
+		const unsigned expected = p.second;
+		const unsigned done = batch_completed_.count(bid) ? batch_completed_[bid] : 0;
+		const sim_time_type first = batch_first_arrival_.count(bid) ? batch_first_arrival_[bid] : 0;
+		const sim_time_type last = batch_last_completion_.count(bid) ? batch_last_completion_[bid] : 0;
+		const sim_time_type lat = (first > 0 && last >= first) ? (last - first) : 0;
+		kv_batch_log_ << flow_id << "," << bid << "," << expected << "," << done << ","
+			<< (batch_read_.count(bid) ? batch_read_[bid] : 0) << ","
+			<< (batch_write_.count(bid) ? batch_write_[bid] : 0) << ","
+			<< (batch_trim_.count(bid) ? batch_trim_[bid] : 0) << ","
+			<< first << "," << last << "," << lat << ",0\n";
+	}
+}
+
 void IOFlowTraceBased::nvmeConsumeIoRequest(CompletionQueueEntry *io_request)
 {
+	HostIORequest* request = nvme_software_request_queue[io_request->Command_Identifier];
+	if (request != nullptr) {
+		if (Simulator->Time() < request->Arrival_time) {
+			PRINT_ERROR("KV request latency underflow: completion " << Simulator->Time()
+				<< " < arrival " << request->Arrival_time)
+		}
+		if (Simulator->Time() < request->Enqueue_time) {
+			PRINT_ERROR("KV request device-response underflow: completion " << Simulator->Time()
+				<< " < enqueue " << request->Enqueue_time)
+		}
+		const sim_time_type device_response = Simulator->Time() - request->Enqueue_time;
+		const sim_time_type end_to_end = Simulator->Time() - request->Arrival_time;
+		if (end_to_end >= (1ULL << 62) || device_response >= (1ULL << 62)) {
+			PRINT_ERROR("KV request latency wrap: end_to_end_ns=" << end_to_end
+				<< " device_response_ns=" << device_response)
+		}
+		LogKvRequestRow(request, device_response, end_to_end);
+		UpdateBatchOnCompletion(request, Simulator->Time());
+	}
 	IOFlowBase::nvmeConsumeIoRequest(io_request);
 	IOFlowBase::nVMeUpdateAndSubmitCompletionQueueTail();
 }
@@ -190,6 +446,15 @@ void IOFlowTraceBased::StartSimulation()
 
 	trace_file.close();
 	PRINT_MESSAGE("Trace file: " << trace_file_path << " seems healthy");
+
+	if (!sidecar_file_path_.empty()) {
+		if (SSD_device_type == HostInterface_Types::SATA) {
+			PRINT_ERROR("Sidecar trace metadata is not supported on SATA flows")
+		}
+		LoadSidecar();
+	}
+	OpenBatchLogs();
+	sidecar_index_ = 0;
 
 	if (total_replay_no == 1)
 	{
@@ -239,6 +504,12 @@ void IOFlowTraceBased::ExecuteSimulatorEvent(MQSimEngine::SimEvent* event)
 				trace_file.close();
 				trace_file.open(trace_file_path);
 				replay_counter++;
+				if (replay_counter >= total_replay_no) {
+					PRINT_ERROR("Trace replay exceeded Relay_Count=" << total_replay_no
+						<< " after generating " << STAT_generated_request_count
+						<< " of " << total_requests_to_be_generated << " requests")
+				}
+				sidecar_index_ = 0;
 				time_offset = Simulator->Time();
 				std::getline(trace_file, trace_line);
 				Utils::HelperFunctions::RemoveCr(trace_line);

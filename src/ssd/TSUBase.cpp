@@ -3,6 +3,9 @@
 #include <string>
 #include "TSUBase.h"
 #include "NVMTransactionFlashWR.h"
+#include "NVMTransactionFlashRD.h"
+#include "DeviceParameterSet.h"
+#include "GCAndWLUnitBase.h"
 #include "../nvm_chip/FlashMemory/FlashParameterSet.h"
 #include "FlashBlockManagerBase.h"
 
@@ -104,8 +107,21 @@ namespace SSD_Components
 	void TSUBase::handleChipIdleSignal(void* context, NVM::FlashMemory::FlashChip* chip)
 	{
 		TSUBase* self = static_cast<TSUBase*>(context);
+		if (self->batch_straggler_enabled_) {
+			for (auto it = self->active_command_suspend_count_.begin();
+				it != self->active_command_suspend_count_.end(); ) {
+				if (it->first.ChannelID == chip->ChannelID && it->first.ChipID == chip->ChipID) {
+					it = self->active_command_suspend_count_.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
 		if (self->_NVMController->GetChannelStatus(chip->ChannelID) == BusChannelStatus::IDLE) {
 			self->processChipRequests(chip);
+		}
+		if (DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase && self->ftl != nullptr && self->ftl->GC_and_WL_Unit != nullptr) {
+			self->ftl->GC_and_WL_Unit->TryProactiveZeroCopyErase(chip);
 		}
 		if (self->transaction_receive_slots.size() > 0) {
 			self->opened_scheduling_reqs = 1;
@@ -184,11 +200,13 @@ namespace SSD_Components
 		// pageEncounterOrder's own vector is ever iterated below; dieToPageToTr
 		// remains lookup-only.
 		using PageToTr = std::vector<NVMTransactionFlash*>;
-		std::unordered_map<flash_die_ID_type, std::unordered_map<flash_page_ID_type, PageToTr>> dieToPageToTr;
+		std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, PageToTr>, ChipDieKeyHash> dieToPageToTr;
 		std::unordered_map<NVMTransactionFlash*, Flash_Transaction_Queue*> transactionOwnerQueue;
-		std::unordered_map<flash_die_ID_type, std::vector<flash_page_ID_type>> pageEncounterOrder;
+		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash> pageEncounterOrder;
+		std::vector<std::pair<ChipDieKey, flash_page_ID_type>> chipPageEncounterOrder;
 
-		auto indexQueue = [this, &dieToPageToTr, &transactionOwnerQueue, &pageEncounterOrder](Flash_Transaction_Queue* q) {
+		auto indexQueue = [this, &dieToPageToTr, &transactionOwnerQueue, &pageEncounterOrder, &chipPageEncounterOrder,
+			targetChannel, targetChipID](Flash_Transaction_Queue* q) {
 			if (q == nullptr) return;
 			for (NVMTransactionFlash* tr : *q) {
 				if (!transactionIsReady(tr)) continue;
@@ -197,9 +215,13 @@ namespace SSD_Components
 					throw std::logic_error("A flash transaction is present in more than one scheduling queue");
 				}
 				transactionOwnerQueue.emplace(tr, q);
-				auto& pageMap = dieToPageToTr[tr->address.DieID];
+				const ChipDieKey chipDie{tr->address.ChannelID, tr->address.ChipID, tr->address.DieID};
+				auto& pageMap = dieToPageToTr[chipDie];
 				if (pageMap.find(tr->address.PageID) == pageMap.end()) {
-					pageEncounterOrder[tr->address.DieID].push_back(tr->address.PageID);
+					pageEncounterOrder[chipDie].push_back(tr->address.PageID);
+					if (chipDie.ChannelID == targetChannel && chipDie.ChipID == targetChipID) {
+						chipPageEncounterOrder.emplace_back(chipDie, tr->address.PageID);
+					}
 				}
 				pageMap[tr->address.PageID].push_back(tr);
 			}
@@ -207,18 +229,58 @@ namespace SSD_Components
 		indexQueue(sourceQueue1);
 		indexQueue(sourceQueue2);
 
-		flash_die_ID_type startDie = (sourceQueue1 != nullptr && sourceQueue1->size() > 0)
-			? sourceQueue1->front()->address.DieID
-			: sourceQueue2->front()->address.DieID;
+		flash_die_ID_type startDie = 0;
+		bool haveReadyStartDie = false;
+		auto considerReadyStart = [&](Flash_Transaction_Queue* q) {
+			if (q == nullptr || haveReadyStartDie) {
+				return;
+			}
+			for (NVMTransactionFlash* tr : *q) {
+				if (!transactionIsReady(tr)) {
+					continue;
+				}
+				startDie = tr->address.DieID;
+				haveReadyStartDie = true;
+				return;
+			}
+		};
+		considerReadyStart(sourceQueue1);
+		considerReadyStart(sourceQueue2);
+		if (!haveReadyStartDie) {
+			return false;
+		}
+
+		if (transactionType == Transaction_Type::READ && batch_straggler_enabled_) {
+			const std::optional<flash_die_ID_type> promotedFirst = PromoteStragglerPagesAcrossChip(
+				targetChannel, targetChipID, pageEncounterOrder, dieToPageToTr, chipPageEncounterOrder);
+			if (promotedFirst.has_value()) {
+				startDie = promotedFirst.value();
+			}
+		}
 
 		for (unsigned int i = 0; i < die_no_per_chip; i++)
 		{
 			flash_die_ID_type tryDie = static_cast<flash_die_ID_type>((startDie + i) % die_no_per_chip);
-			auto dieIt = dieToPageToTr.find(tryDie);
+			const ChipDieKey tryKey{targetChannel, targetChipID, tryDie};
+			const bool dieFree = _NVMController->IsDieAvailable(chip, tryDie);
+			if (!dieFree) {
+				if (transactionType == Transaction_Type::WRITE && !suspensionRequired) {
+					continue;
+				}
+				if (transactionType == Transaction_Type::READ) {
+					if (!suspensionRequired) {
+						continue;
+					}
+					if (!_NVMController->IsDieSuspendable(chip, tryDie)) {
+						continue;
+					}
+				}
+			}
+			auto dieIt = dieToPageToTr.find(tryKey);
 			if (dieIt == dieToPageToTr.end())
 				continue;
 
-			auto orderIt = pageEncounterOrder.find(tryDie);
+			auto orderIt = pageEncounterOrder.find(tryKey);
 			if (orderIt == pageEncounterOrder.end()) {
 				throw std::logic_error("TSUBase::issueCommandToChip: a die present in dieToPageToTr has no "
 					"corresponding pageEncounterOrder entry -- these two containers must always be populated "
@@ -250,7 +312,7 @@ namespace SSD_Components
 				{
 					if (!(planeVector & (1u << tr->address.PlaneID)))
 					{
-						tr->suspendRequired = suspensionRequired;
+						tr->suspendRequired = suspensionRequired && !dieFree;
 						planeVector |= 1u << tr->address.PlaneID;
 						dispatch_slots.push_back(tr);
 						DEBUG(issueCntr++ << ": " << Simulator->Time() << " Issueing Transaction - Type:" << TRTOSTR(tr) << ", PPA:" << tr->PPA << ", LPA:" << tr->LPA << ", Channel: " << tr->address.ChannelID << ", Chip: " << tr->address.ChipID);
@@ -259,6 +321,16 @@ namespace SSD_Components
 					}
 				}
 				if (dispatch_slots.empty()) continue;
+
+				if (transactionType == Transaction_Type::READ && batch_straggler_enabled_) {
+					const ChipDieKey promotionKey{targetChannel, targetChipID, 0};
+					for (NVMTransactionFlash* tr : dispatch_slots) {
+						if (!IsStragglerRead(tr)) {
+							straggler_consecutive_promotions_[promotionKey] = 0;
+							break;
+						}
+					}
+				}
 
 				for (NVMTransactionFlash* tr : dispatch_slots)
 				{
@@ -412,6 +484,9 @@ namespace SSD_Components
 		}
 
 		if (!oneShotDieAvailable(chip, key.DieID)) {
+			return false;
+		}
+		if (_NVMController->GetChannelStatus(chip->ChannelID) != BusChannelStatus::IDLE) {
 			return false;
 		}
 
@@ -698,6 +773,10 @@ namespace SSD_Components
 					holdPreparedOneShotBundle(cdk, dispatch_slots);
 					return true;
 				}
+				if (_NVMController->GetChannelStatus(chip->ChannelID) != BusChannelStatus::IDLE) {
+					holdPreparedOneShotBundle(cdk, dispatch_slots);
+					return true;
+				}
 
 				_NVMController->SendCommandToChip(dispatch_slots);
 				return true;
@@ -739,5 +818,219 @@ namespace SSD_Components
 		if (chipStatus == ChipStatus::IDLE && channelStatus == BusChannelStatus::IDLE) {
 			dispatchOneShotForChip(chip, &key, false);
 		}
+	}
+
+	void TSUBase::ConfigureKvSchedulingFromParameters()
+	{
+		batch_straggler_enabled_ = DeviceParameterSet::Enable_Batch_Straggler_TSU;
+		straggler_completion_ratio_ = DeviceParameterSet::Straggler_Completion_Ratio;
+		straggler_remaining_pages_ = DeviceParameterSet::Straggler_Remaining_Pages;
+		straggler_max_suspend_count_ = DeviceParameterSet::Straggler_Max_Suspend_Count;
+		straggler_suspend_threshold_ns_ = DeviceParameterSet::Straggler_Suspend_Threshold_ns;
+		straggler_max_consecutive_promotions_ = DeviceParameterSet::Straggler_Max_Consecutive_Promotions;
+	}
+
+	bool TSUBase::IsStragglerRead(const NVMTransactionFlash* tr) const
+	{
+		if (!batch_straggler_enabled_ || tr == nullptr || tr->type != Transaction_Type::READ
+			|| tr->source != Transaction_Source_Type::USERIO) {
+			return false;
+		}
+		const uint64_t batch_id = tr->kvBatchId;
+		if (batch_id == 0) {
+			return false;
+		}
+		const BatchProgressTracker* b = batch_registry_.Find(batch_id);
+		if (b == nullptr || b->arrivedReadPages == 0) {
+			return false;
+		}
+		if (b->completedReadPages > b->arrivedReadPages) {
+			return false;
+		}
+		const unsigned int remaining = b->arrivedReadPages - b->completedReadPages;
+		const double ratio = static_cast<double>(b->completedReadPages) / static_cast<double>(b->arrivedReadPages);
+		return ratio >= straggler_completion_ratio_ || remaining <= straggler_remaining_pages_;
+	}
+
+	std::optional<flash_die_ID_type> TSUBase::PromoteStragglerPagesAcrossChip(
+		flash_channel_ID_type targetChannel,
+		flash_chip_ID_type targetChipID,
+		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,
+		const std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>, ChipDieKeyHash>& dieToPageToTr,
+		const std::vector<std::pair<ChipDieKey, flash_page_ID_type>>& chipPageEncounterOrder)
+	{
+		if (chipPageEncounterOrder.empty()) {
+			return std::nullopt;
+		}
+		std::vector<std::pair<ChipDieKey, flash_page_ID_type>> order = chipPageEncounterOrder;
+		const std::vector<std::pair<ChipDieKey, flash_page_ID_type>> before = order;
+		ChipDieKey promotionKey{targetChannel, targetChipID, 0};
+		if (batch_straggler_enabled_
+			&& straggler_consecutive_promotions_[promotionKey] >= straggler_max_consecutive_promotions_) {
+			if (kv_device_stats_ != nullptr) {
+				kv_device_stats_->KV_Straggler_Starvation_Cap_Hits++;
+			}
+			straggler_consecutive_promotions_[promotionKey] = 0;
+			return std::nullopt;
+		}
+		std::stable_partition(order.begin(), order.end(), [&](const std::pair<ChipDieKey, flash_page_ID_type>& slot) {
+			auto dieIt = dieToPageToTr.find(slot.first);
+			if (dieIt == dieToPageToTr.end()) {
+				return false;
+			}
+			auto pageIt = dieIt->second.find(slot.second);
+			if (pageIt == dieIt->second.end() || pageIt->second.empty()) {
+				return false;
+			}
+			for (NVMTransactionFlash* tr : pageIt->second) {
+				if (IsStragglerRead(tr)) {
+					return true;
+				}
+			}
+			return false;
+		});
+		if (order == before) {
+			return std::nullopt;
+		}
+		for (auto& dieEntry : pageEncounterOrder) {
+			if (dieEntry.first.ChannelID == targetChannel && dieEntry.first.ChipID == targetChipID) {
+				dieEntry.second.clear();
+			}
+		}
+		for (const auto& slot : order) {
+			pageEncounterOrder[slot.first].push_back(slot.second);
+		}
+		straggler_consecutive_promotions_[promotionKey]++;
+		if (kv_device_stats_ != nullptr) {
+			kv_device_stats_->KV_Straggler_Page_Promotions++;
+		}
+		return order.front().first.DieID;
+	}
+
+	void TSUBase::PromoteStragglerPages(const ChipDieKey& chipDie,
+		std::unordered_map<ChipDieKey, std::vector<flash_page_ID_type>, ChipDieKeyHash>& pageEncounterOrder,
+		const std::unordered_map<ChipDieKey, std::unordered_map<flash_page_ID_type, std::vector<NVMTransactionFlash*>>, ChipDieKeyHash>& dieToPageToTr)
+	{
+		auto orderIt = pageEncounterOrder.find(chipDie);
+		auto dieIt = dieToPageToTr.find(chipDie);
+		if (orderIt == pageEncounterOrder.end() || dieIt == dieToPageToTr.end()) {
+			return;
+		}
+		std::vector<flash_page_ID_type>& order = orderIt->second;
+		if (batch_straggler_enabled_
+			&& straggler_consecutive_promotions_[chipDie] >= straggler_max_consecutive_promotions_) {
+			if (kv_device_stats_ != nullptr) {
+				kv_device_stats_->KV_Straggler_Starvation_Cap_Hits++;
+			}
+			straggler_consecutive_promotions_[chipDie] = 0;
+			return;
+		}
+		const std::vector<flash_page_ID_type> before = order;
+		std::stable_partition(order.begin(), order.end(), [&](flash_page_ID_type pageId) {
+			auto pageIt = dieIt->second.find(pageId);
+			if (pageIt == dieIt->second.end() || pageIt->second.empty()) {
+				return false;
+			}
+			for (NVMTransactionFlash* tr : pageIt->second) {
+				if (IsStragglerRead(tr)) {
+					return true;
+				}
+			}
+			return false;
+		});
+		if (order == before) {
+			return;
+		}
+		straggler_consecutive_promotions_[chipDie]++;
+		if (kv_device_stats_ != nullptr) {
+			kv_device_stats_->KV_Straggler_Page_Promotions++;
+		}
+	}
+
+	sim_time_type TSUBase::EffectiveReadSuspendThreshold(const NVMTransactionFlash* frontTr, sim_time_type defaultThreshold) const
+	{
+		if (!batch_straggler_enabled_ || frontTr == nullptr || !IsStragglerRead(frontTr)) {
+			return defaultThreshold;
+		}
+		return straggler_suspend_threshold_ns_;
+	}
+
+	void TSUBase::NotifyKvUserRequestArrived(UserRequest* r)
+	{
+		if (!batch_straggler_enabled_ || r == nullptr) {
+			return;
+		}
+		batch_registry_.OnRequestArrived(r);
+	}
+
+	void TSUBase::NotifyKvReadPageArrived(NVMTransactionFlash* tr)
+	{
+		if (!batch_straggler_enabled_ || tr == nullptr || tr->type != Transaction_Type::READ
+			|| tr->source != Transaction_Source_Type::USERIO || tr->kvBatchId == 0) {
+			return;
+		}
+		BatchProgressTracker* b = batch_registry_.Acquire(tr->kvBatchId);
+		b->arrivedReadPages++;
+	}
+
+	void TSUBase::NotifyKvReadPageCompleted(NVMTransactionFlash* tr)
+	{
+		if (!batch_straggler_enabled_ || tr == nullptr || tr->type != Transaction_Type::READ
+			|| tr->source != Transaction_Source_Type::USERIO || tr->kvBatchId == 0) {
+			return;
+		}
+		if (auto* rd = dynamic_cast<NVMTransactionFlashRD*>(tr); rd != nullptr && rd->RelatedWrite != nullptr) {
+			return;
+		}
+		batch_registry_.OnReadPageCompletedByBatchId(tr->kvBatchId);
+	}
+
+	void TSUBase::NotifyKvUserRequestCompleted(UserRequest* r)
+	{
+		if (!batch_straggler_enabled_ || r == nullptr) {
+			return;
+		}
+		batch_registry_.OnRequestCompleted(r);
+	}
+
+	bool TSUBase::writeTransactionReadyForDispatch(const NVMTransactionFlashWR* wr) const
+	{
+		return wr->RelatedRead == nullptr && !wr->StagingTransferPending;
+	}
+
+	bool TSUBase::anyReadyWriteTargetsFreeDie(NVM::FlashMemory::FlashChip* chip,
+		Flash_Transaction_Queue* sourceQueue1, Flash_Transaction_Queue* sourceQueue2) const
+	{
+		auto scan_queue = [&](Flash_Transaction_Queue* q) -> bool {
+			if (q == nullptr) {
+				return false;
+			}
+			for (NVMTransactionFlash* tr : *q) {
+				if (tr->type != Transaction_Type::WRITE) {
+					continue;
+				}
+				NVMTransactionFlashWR* wr = static_cast<NVMTransactionFlashWR*>(tr);
+				if (!writeTransactionReadyForDispatch(wr)) {
+					continue;
+				}
+				if (_NVMController->IsDieAvailable(chip, tr->address.DieID)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		return scan_queue(sourceQueue1) || scan_queue(sourceQueue2);
+	}
+	bool TSUBase::userWriteQueueHasReadyTransaction(Flash_Transaction_Queue& queue) const
+	{
+		for (NVMTransactionFlash* tr : queue) {
+			if (tr->type != Transaction_Type::WRITE) continue;
+			if (writeTransactionReadyForDispatch(static_cast<NVMTransactionFlashWR*>(tr))) return true;
+		}
+		return false;
+	}
+	bool TSUBase::userReadQueueHasReadyTransaction(Flash_Transaction_Queue& queue) const
+	{
+		return !queue.empty();
 	}
 }

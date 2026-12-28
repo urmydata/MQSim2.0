@@ -25,6 +25,7 @@ namespace NVM
 			bool Suspended;
 
 			sim_time_type STAT_TotalProgramTime, STAT_TotalReadTime, STAT_TotalEraseTime, STAT_TotalXferTime;
+			sim_time_type STAT_BusyStart, STAT_BusyAccum;
 		};
 	}
 }

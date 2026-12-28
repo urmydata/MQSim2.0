@@ -150,7 +150,10 @@ public:
 	int Percentage_To_Be_Executed;
 	int Relay_Count; 
 	Trace_Time_Unit Time_Unit;
-	
+	std::string Sidecar_File_Path;
+	bool Enable_Batch_Logging{false};
+	std::string Batch_Log_Path;
+
 	void SerializeToXml(Utils::XmlWriter& xmlwriter);
 	void DeserializeFromXml(rapidxml::xml_node<> *node);
 };

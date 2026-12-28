@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <stdexcept>
 #include "../sim/Engine.h"
 #include "../nvm_chip/NVM_Types.h"
@@ -7,6 +8,11 @@
 #include "FTL.h"
 #include "TSUBase.h"
 #include "AddressMappingUnitBase.h"
+#include "AddressMappingUnitPageLevel.h"
+#include "DeviceParameterSet.h"
+#include "KvWorkloadHints.h"
+#include "AdmissionStats.h"
+#include <ostream>
 
 namespace SSD_Components
 {
@@ -136,6 +142,7 @@ namespace SSD_Components
 		if (wasUnderBackpressure && CanAcceptMoreUserIO()) {
 			wasUnderBackpressure = false;
 			BroadcastFreeSlotAvailableInCache(streamId);
+			static_cast<FTL*>(nvm_firmware)->TSU->RetryPendingTransactions();
 		}
 	}
 
@@ -165,7 +172,9 @@ namespace SSD_Components
 			bool result = !any_turned_off_stream || writeStagingHasRoomForOnePage();
 			if (!result) {
 				wasUnderBackpressure = true;
+				AdmissionStats::NoteCacheReject();
 			}
+			AdmissionStats::NoteStaging(staging_sram_occupied_bytes + staging_dram_occupied_bytes);
 			return result;
 		}
 		unsigned int cache_occupied_slots = per_stream_cache[0]->GetOccupiedSlotCount();
@@ -186,8 +195,11 @@ namespace SSD_Components
 			result = false;
 		}
 
-		if (!result)
+		if (!result) {
 			wasUnderBackpressure = true;
+			AdmissionStats::NoteCacheReject();
+		}
+		AdmissionStats::NoteStaging(staging_sram_occupied_bytes + staging_dram_occupied_bytes);
 
 		return result;
 	}
@@ -215,6 +227,94 @@ namespace SSD_Components
 		DataCacheFlash* cache = per_stream_cache[stream_id];
 		if (cache->Exists(stream_id, lpa)) {
 			cache->RemoveSectorsOrSlot(stream_id, lpa, sectors_being_deallocated);
+		}
+	}
+
+	bool DataCacheManagerFlashSimple::isLargeKvWriteStagingQuota(const UserRequest* user_request)
+	{
+		if (user_request->type != UserRequestType::WRITE) {
+			return false;
+		}
+		if (!DeviceParameterSet::Enable_Bimodal_Placement) {
+			return false;
+		}
+		if (user_request->kvSizeClass == KvSizeClass::CSA) {
+			return false;
+		}
+		return user_request->sizeInByte > DeviceParameterSet::SWA_Size_Threshold_Bytes;
+	}
+
+	unsigned int DataCacheManagerFlashSimple::largeWriteStagingQuotaBytes() const
+	{
+		/* At most 1/8 of the device-wide staging pool per large SWA host request,
+		 * so several multi-megabyte objects can share the 2 MiB pool without one
+		 * admission pass consuming every slot before NAND completes. */
+		const unsigned int page_bytes = sector_no_per_page * SECTOR_SIZE_IN_BYTE;
+		const unsigned int cap = write_staging_sram_capacity_bytes / 8;
+		return cap >= page_bytes ? cap : page_bytes;
+	}
+
+	void DataCacheManagerFlashSimple::releaseStagingReservationForWrite(NVMTransactionFlashWR* tr)
+	{
+		auto it = staging_pool_of_transaction.find(tr);
+		if (it == staging_pool_of_transaction.end()) {
+			return;
+		}
+		unsigned int bytes = tr->dataAndMetadataSizeInByte;
+		if (it->second) {
+			staging_dram_occupied_bytes = (staging_dram_occupied_bytes >= bytes)
+				? staging_dram_occupied_bytes - bytes : 0;
+		} else {
+			staging_sram_occupied_bytes = (staging_sram_occupied_bytes >= bytes)
+				? staging_sram_occupied_bytes - bytes : 0;
+		}
+		staging_pool_of_transaction.erase(it);
+	}
+
+	unsigned int DataCacheManagerFlashSimple::stagingBytesReservedForRequest(const UserRequest* user_request) const
+	{
+		unsigned int sum = 0;
+		for (const auto& entry : staging_pool_of_transaction) {
+			if (entry.first->userIORequest == user_request) {
+				sum += entry.first->dataAndMetadataSizeInByte;
+			}
+		}
+		return sum;
+	}
+
+	void DataCacheManagerFlashSimple::DumpStagingWaitGraph(std::ostream& out) const
+	{
+		out << "### Write staging (TURNED_OFF)\n";
+		out << "sram_occupied_bytes=" << staging_sram_occupied_bytes
+			<< " dram_occupied_bytes=" << staging_dram_occupied_bytes
+			<< " staging_pool_entries=" << staging_pool_of_transaction.size()
+			<< " deferred_write_requests=" << deferred_write_requests_.size() << "\n";
+		AddressMappingUnitPageLevel* amu = dynamic_cast<AddressMappingUnitPageLevel*>(
+			static_cast<FTL*>(nvm_firmware)->Address_Mapping_Unit);
+		size_t idx = 0;
+		for (const auto& entry : staging_pool_of_transaction) {
+			NVMTransactionFlashWR* tr = entry.first;
+			io_request_id_type die_owner;
+			if (amu != nullptr) {
+				SwaDieReservationKey key{
+					tr->address.ChannelID, tr->address.ChipID, tr->address.DieID};
+				die_owner = amu->LookupSwaDieReservationOwner(key);
+			}
+			out << "  staging[" << idx++ << "] kv_req=" << tr->kvUserRequestId
+				<< " LPA=" << tr->LPA
+				<< " die=(" << (unsigned)tr->address.ChannelID << ","
+				<< (unsigned)tr->address.ChipID << ","
+				<< (unsigned)tr->address.DieID << ","
+				<< (unsigned)tr->address.PlaneID << ")"
+				<< " pool=" << (entry.second ? "DRAM" : "SRAM")
+				<< " staging_pending=" << (tr->StagingTransferPending ? 1 : 0)
+				<< " related_read=" << (tr->RelatedRead != nullptr ? 1 : 0)
+				<< " phys_det=" << (tr->physicalAddressDetermined ? 1 : 0)
+				<< " bytes=" << tr->dataAndMetadataSizeInByte;
+			if (!die_owner.empty()) {
+				out << " die_reserved_by=" << die_owner;
+			}
+			out << "\n";
 		}
 	}
 
@@ -343,6 +443,12 @@ namespace SSD_Components
 					if (!stagingFits(bytes, staging_sram_occupied_bytes, staging_dram_occupied_bytes, use_dram)) {
 						break; // stop admitting further transactions; preserves order
 					}
+					if (isLargeKvWriteStagingQuota(user_request)) {
+						const unsigned int cap = largeWriteStagingQuotaBytes();
+						if (stagingBytesReservedForRequest(user_request) + bytes > cap) {
+							break;
+						}
+					}
 					staging_pool_of_transaction[tr] = use_dram;
 					/* Gates TSUBase::transactionIsReady until this transaction's
 					 * own transfer-completion event (below) clears it -- the
@@ -362,6 +468,7 @@ namespace SSD_Components
 						sram_bytes_total += bytes;
 						sram_transactions->push_back(tr);
 					}
+					AdmissionStats::NoteStaging(staging_sram_occupied_bytes + staging_dram_occupied_bytes);
 					dispatch_now.push_back(*it);
 					it = user_request->transactionList.erase(it);
 				}
@@ -374,7 +481,7 @@ namespace SSD_Components
 					// Something remains unadmitted this pass -- park for retry
 					// once this pass's own admitted chunk (if any) completes
 					// and releases capacity, or once something else does.
-					deferred_write_requests_.push(user_request);
+					deferred_write_requests_.push_back(user_request);
 				}
 
 				if (sram_bytes_total > 0) {
@@ -418,22 +525,23 @@ namespace SSD_Components
 
 	void DataCacheManagerFlashSimple::retryDeferredWriteRequests()
 	{
-		/* Only ever the FRONT request, and only one retry attempt per release.
-		 * Skipping past it to try a later, possibly-smaller arrival would let
-		 * that later request cut ahead of an earlier one still parked here.
-		 * Reprocessing re-enters processNewUserRequest's own TURNED_OFF
-		 * branch from the top, which admits as much of `next`'s own
-		 * (possibly already-partially-admitted) remaining transactionList as
-		 * fits now and pushes it right back onto this same queue, in the same
-		 * position, if anything is still left over -- the identical admission
-		 * logic a freshly-arrived request uses, not a second,
-		 * independently-maintained copy of it. */
 		if (deferred_write_requests_.empty()) {
 			return;
 		}
-		UserRequest* next = deferred_write_requests_.front();
-		deferred_write_requests_.pop();
-		processNewUserRequest(next);
+		bool progress = false;
+		do {
+			progress = false;
+			const std::size_t pass_count = deferred_write_requests_.size();
+			for (std::size_t i = 0; i < pass_count; i++) {
+				UserRequest* next = deferred_write_requests_.front();
+				deferred_write_requests_.pop_front();
+				const std::size_t remaining_before = next->transactionList.size();
+				processNewUserRequest(next);
+				if (next->transactionList.size() < remaining_before) {
+					progress = true;
+				}
+			}
+		} while (progress && !deferred_write_requests_.empty());
 	}
 
 	void DataCacheManagerFlashSimple::writeToDestageBuffer(UserRequest* user_request)
@@ -525,12 +633,34 @@ namespace SSD_Components
 		}
 
 		if (transaction->source == Transaction_Source_Type::USERIO) {
+			transaction->kvNandCompleteNs = Simulator->Time();
+			/* Writes are unlinked at dispatch and the UserRequest may already
+			 * be deleted, so userIORequest is dangling. Reads stay linked
+			 * until this completion. */
+			if (transaction->type == Transaction_Type::READ
+				&& transaction->userIORequest != nullptr
+				&& static_cast<NVMTransactionFlashRD*>(transaction)->RelatedWrite == nullptr) {
+				transaction->userIORequest->kvNandCompleteNs = Simulator->Time();
+				if (transaction->kvNandIssueNs != 0
+					&& transaction->userIORequest->kvNandIssueNs == 0) {
+					transaction->userIORequest->kvNandIssueNs = transaction->kvNandIssueNs;
+				}
+			}
 			self->broadcastUserMemoryTransactionServicedSignal(transaction);
 		}
 
 		if (transaction->type == Transaction_Type::READ) {
 			if (static_cast<NVMTransactionFlashRD*>(transaction)->RelatedWrite != nullptr) {
-				static_cast<NVMTransactionFlashRD*>(transaction)->RelatedWrite->RelatedRead = nullptr;
+				NVMTransactionFlashWR* related_write =
+					static_cast<NVMTransactionFlashRD*>(transaction)->RelatedWrite;
+				related_write->RelatedRead = nullptr;
+				/* The write may already sit in a TSU queue on a different
+				 * channel than this update read. Clearing RelatedRead makes
+				 * it ready, but Schedule() is a no-op with an empty receive
+				 * list and the channel-idle handler only walks the read's
+				 * own channel. Without an explicit retry the write can sit
+				 * forever once the device goes idle. */
+				static_cast<FTL*>(self->nvm_firmware)->TSU->RetryPendingTransactions();
 				return;
 			}
 			switch (self->caching_mode_per_input_stream[transaction->Stream_id])
@@ -557,20 +687,9 @@ namespace SSD_Components
 				 * and let any admission backpressure that reservation caused
 				 * resume. */
 				NVMTransactionFlashWR* tr = static_cast<NVMTransactionFlashWR*>(transaction);
-				auto it = self->staging_pool_of_transaction.find(tr);
-				if (it != self->staging_pool_of_transaction.end()) {
-					unsigned int bytes = tr->dataAndMetadataSizeInByte;
-					if (it->second) {
-						self->staging_dram_occupied_bytes = (self->staging_dram_occupied_bytes >= bytes)
-							? self->staging_dram_occupied_bytes - bytes : 0;
-					} else {
-						self->staging_sram_occupied_bytes = (self->staging_sram_occupied_bytes >= bytes)
-							? self->staging_sram_occupied_bytes - bytes : 0;
-					}
-					self->staging_pool_of_transaction.erase(it);
-				}
-				self->tryBroadcastFreeSlotAvailableInCache(transaction->Stream_id);
+				self->releaseStagingReservationForWrite(tr);
 				self->retryDeferredWriteRequests();
+				self->tryBroadcastFreeSlotAvailableInCache(transaction->Stream_id);
 				break;
 			}
 			case Caching_Mode::WRITE_CACHE:
@@ -724,6 +843,19 @@ namespace SSD_Components
 		Data_Cache_Simulation_Event_Type eventType = static_cast<Data_Cache_Simulation_Event_Type>(ev->Type);
 
 		MemoryTransferInfo* transfer_inf = static_cast<MemoryTransferInfo*>(ev->Parameters);
+		if (transfer_inf->StagedTransactions != nullptr) {
+			/* Stamp staging completion before the USERIO finish path below.
+			 * A cache hit can complete and delete the UserRequest while these
+			 * flash transactions still hold userIORequest. */
+			for (NVMTransactionFlashWR* tr : *transfer_inf->StagedTransactions) {
+				/* This event is what later acknowledges the write, so the
+				 * UserRequest is still alive here even though the flash
+				 * transaction was unlinked at dispatch. */
+				if (tr->userIORequest != nullptr) {
+					tr->userIORequest->kvStagingDoneNs = Simulator->Time();
+				}
+			}
+		}
 		switch (eventType)
 		{
 		case Data_Cache_Simulation_Event_Type::MEMORY_READ_FOR_USERIO_FINISHED:

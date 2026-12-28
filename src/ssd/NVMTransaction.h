@@ -4,7 +4,9 @@
 #include <list>
 #include "../sim/Sim_Defs.h"
 #include "../sim/Engine.h"
-#include "UserRequest.h"
+#include "SSD_Defs.h"
+#include "KvWorkloadHints.h"
+#include "Host_Interface_NVMe_Priorities.h"
 
 namespace SSD_Components
 {
@@ -54,6 +56,18 @@ namespace SSD_Components
 		In other words, these variables are not important if FlashTransactions is used for garbage collection.*/
 		sim_time_type statExecutionTime, statTransferTime;
 		unsigned int dataAndMetadataSizeInByte; //number of bytes contained in the request: bytes in the real page + bytes of metadata
+
+		io_request_id_type kvUserRequestId{};
+		uint64_t kvBatchId = 0;
+		KvSizeClass kvSizeClass = KvSizeClass::OTHER;
+		unsigned int kvUserRequestSizeInByte = 0;
+		unsigned int kvPagesTotal = 0;
+		sim_time_type kvBarrierParkNs = 0;
+		sim_time_type kvNandIssueNs = 0;
+		sim_time_type kvNandCompleteNs = 0;
+		sim_time_type kvSuspendNs = 0;
+
+		void copyKvMetadataFromUserRequest(const UserRequest* user_request);
 	};
 }
 

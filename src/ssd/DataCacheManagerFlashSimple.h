@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <list>
+#include <deque>
 #include <queue>
 #include <unordered_map>
 #include "../nvm_chip/FlashMemory/FlashTypes.h"
@@ -35,6 +36,7 @@ namespace SSD_Components
 		void SetupTriggers() override;
 		void DoWarmup(std::vector<Utils::WorkloadStatistics*> workload_stats) override;
 		bool CanAcceptMoreUserIO() override;
+		void DumpStagingWaitGraph(std::ostream& out) const override;
 		/* See DataCacheManagerBase::PurgeCachedWriteIfPresent's own
 		 * comment. */
 		void PurgeCachedWriteIfPresent(stream_id_type stream_id, LPA_type lpa, page_status_type sectors_being_deallocated) override;
@@ -108,7 +110,7 @@ namespace SSD_Components
 		 * retry is left at the front rather than skipped past, so a later,
 		 * smaller arrival can never cut ahead of an earlier one still
 		 * waiting. */
-		std::queue<UserRequest*> deferred_write_requests_;
+		std::deque<UserRequest*> deferred_write_requests_;
 		void retryDeferredWriteRequests();
 
 		bool sram_channel_is_busy = false;
@@ -125,6 +127,10 @@ namespace SSD_Components
 		 * returns whether `bytes` fits in SRAM or DRAM without exceeding
 		 * either configured capacity, and if so, which one (`use_dram`). */
 		bool stagingFits(unsigned int bytes, unsigned int sram_used, unsigned int dram_used, bool& use_dram) const;
+		unsigned int stagingBytesReservedForRequest(const UserRequest* user_request) const;
+		static bool isLargeKvWriteStagingQuota(const UserRequest* user_request);
+		unsigned int largeWriteStagingQuotaBytes() const;
+		void releaseStagingReservationForWrite(NVMTransactionFlashWR* tr);
 	};
 }
 

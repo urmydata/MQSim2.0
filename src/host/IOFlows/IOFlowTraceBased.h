@@ -4,9 +4,12 @@
 #include <string>
 #include <iostream>
 #include <fstream>
+#include <unordered_map>
+#include <vector>
 #include "IOFlowBase.h"
 #include "ASCII_Trace_Definition.h"
 #include "../../storage_subsystem/StreamParameterSet.h"
+#include "../../ssd/KvWorkloadHints.h"
 
 namespace Host_Components
 {
@@ -24,6 +27,7 @@ public:
 		Host_Completion_Check_Mode host_completion_check_mode = Host_Completion_Check_Mode::POLLING,
 		sim_time_type host_completion_check_delay = 0,
 		sim_time_type host_request_submission_delay = 0);
+	void ConfigureKvTraceFlow(const std::string& sidecar_path, bool enable_batch_logging, const std::string& batch_log_path);
 	~IOFlowTraceBased();
 	HostIORequest *GenerateNextRequest();
 	void StartSimulation();
@@ -31,11 +35,13 @@ public:
 	void ExecuteSimulatorEvent(MQSimEngine::SimEvent *);
 	void GetStatistics(Utils::WorkloadStatistics &stats);
 private:
-	/* Confirmed write-only -- this flow's own ASCII trace format
-	 * carries no per-line timestamp column at all (GenerateNextRequest
-	 * reads only type/size/address; Arrival_time comes from
-	 * time_offset + Simulator->Time(), not anything parsed from the
-	 * trace), so there is nothing for a time unit to scale. */
+	struct KvSidecarRow
+	{
+		uint64_t batchId = 0;
+		SSD_Components::KvSizeClass sizeClass = SSD_Components::KvSizeClass::OTHER;
+		uint16_t fdpRuh = 65535;
+	};
+
 	unsigned int percentage_to_be_simulated;
 	std::string trace_file_path;
 	std::ifstream trace_file;
@@ -43,6 +49,32 @@ private:
 	unsigned int total_requests_in_file;
 	std::vector<std::string> current_trace_line;
 	sim_time_type time_offset;
+
+	std::string sidecar_file_path_;
+	std::vector<KvSidecarRow> sidecar_rows_;
+	size_t sidecar_index_ = 0;
+	uint64_t max_batch_id_ = 0;
+	bool enable_batch_logging_ = false;
+	std::string batch_log_path_;
+	std::ofstream kv_request_log_;
+	std::ofstream kv_batch_log_;
+	unsigned long kv_request_seq_ = 0;
+	std::unordered_map<uint64_t, unsigned int> batch_expected_;
+	std::unordered_map<uint64_t, unsigned int> batch_expected_base_;
+	std::unordered_map<uint64_t, unsigned int> batch_completed_;
+	std::unordered_map<uint64_t, unsigned int> batch_read_;
+	std::unordered_map<uint64_t, unsigned int> batch_write_;
+	std::unordered_map<uint64_t, unsigned int> batch_trim_;
+	std::unordered_map<uint64_t, sim_time_type> batch_first_arrival_;
+	std::unordered_map<uint64_t, sim_time_type> batch_last_completion_;
+
+	static SSD_Components::KvSizeClass ParseSizeClass(const std::string& token);
+	void LoadSidecar();
+	void OpenBatchLogs();
+	void LogKvRequestRow(const HostIORequest* request, sim_time_type device_response_ns, sim_time_type end_to_end_ns);
+	void UpdateBatchOnRequest(const HostIORequest* request);
+	void UpdateBatchOnCompletion(const HostIORequest* request, sim_time_type completion_ns);
+	void FlushIncompleteBatches();
 
 	void nvmeConsumeIoRequest(CompletionQueueEntry*);
 	void sataConsumeIoRequest(HostIORequest*);

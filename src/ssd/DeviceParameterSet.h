@@ -187,6 +187,23 @@ public:
 	static bool pSLC_Idle_Fold_Enabled_Seen;
 	static unsigned int pSLC_Foldback_Reserve_Blocks_Per_Plane;
 
+	/* KV-Cache SSD ablation toggles (default off = baseline MQSim). */
+	static bool Enable_Lazy_FDP_Write_Frontiers;
+	static bool Enable_Bimodal_Placement;
+	static unsigned int SWA_Size_Threshold_Bytes;
+	static unsigned int SWA_RUH_ID;
+	static unsigned int Bimodal_Load_Margin;
+	static std::string Preconditioning_Layout_File;
+	static bool Enable_Persistent_FDP;
+	static bool Enable_Deferred_TRIM;
+	static bool Enable_Proactive_ZeroCopy_Erase;
+	static bool Enable_Batch_Straggler_TSU;
+	static double Straggler_Completion_Ratio;
+	static unsigned int Straggler_Remaining_Pages;
+	static unsigned int Straggler_Max_Suspend_Count;
+	static uint64_t Straggler_Suspend_Threshold_ns;
+	static unsigned int Straggler_Max_Consecutive_Promotions;
+
 	void SerializeToXml(Utils::XmlWriter& xmlwriter);
 	void DeserializeFromXml(rapidxml::xml_node<> *node);
 

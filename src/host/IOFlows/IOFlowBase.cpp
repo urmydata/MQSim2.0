@@ -6,6 +6,7 @@
 #include "../../sim/Engine.h"
 #include "../../storage_subsystem/StreamParameterSet.h"
 #include "../../communication/PCIeMessage.h"
+#include "../../ssd/AdmissionStats.h"
 
 namespace Host_Components
 {
@@ -598,7 +599,7 @@ IOFlowBase::IOFlowBase(
 	
 	SubmissionQueueEntry* IOFlowBase::NVMeReadSqe(uint64_t address)
 	{
-		SubmissionQueueEntry* sqe = new SubmissionQueueEntry;
+		SubmissionQueueEntry* sqe = new SubmissionQueueEntry();
 		HostIORequest* request = request_queue_in_memory[(uint16_t)((address - nvme_queue_pair.Submission_queue_memory_base_address) / sizeof(SubmissionQueueEntry))];
 		
 		if (request == nullptr) {
@@ -606,6 +607,10 @@ IOFlowBase::IOFlowBase(
 		}
 
 		sqe->Command_Identifier = request->IO_queue_info;
+		if (request->kvBatchId != 0 || request->kvHintPresent
+			|| request->kvSizeClass != SSD_Components::KvSizeClass::OTHER) {
+			SqeSetKvMetadata(sqe, request->kvBatchId, request->kvSizeClass, request->kvHintPresent);
+		}
 		if (request->Type == Host_IO_Request_Type::READ) {
 			sqe->Opcode = NVME_READ_OPCODE;
 			sqe->Command_specific[0] = (uint32_t) request->Start_LBA;
@@ -639,8 +644,13 @@ IOFlowBase::IOFlowBase(
 			sqe->Command_specific[0] = (uint32_t)request->Start_LBA;
 			sqe->Command_specific[1] = (uint32_t)(request->Start_LBA >> 32);
 			sqe->Command_specific[2] = ((uint32_t)((uint16_t)request->LBA_count)) & (uint32_t)(0x0000ffff);
-			sqe->Command_specific[4] = request->Placement_Identifier.Reclaim_Group_Identifier; //A hack to communicate FDP data
-			sqe->Command_specific[5] = request->Placement_Identifier.placementHandle; //A hack to communicate FDP data
+			if (request->kvHintPresent) {
+				sqe->Command_specific[4] = 0;
+				sqe->Command_specific[5] = request->Placement_Identifier.placementHandle;
+			} else {
+				sqe->Command_specific[4] = request->Placement_Identifier.Reclaim_Group_Identifier; //A hack to communicate FDP data
+				sqe->Command_specific[5] = request->Placement_Identifier.placementHandle; //A hack to communicate FDP data
+			}
 			sqe->PRP_entry_1 = write_data_address;//Dummy address uniquely identifies this write DMA
 			sqe->PRP_entry_2 = write_data_address + 0x1000;//Dummy second PRP
 		}
@@ -1159,7 +1169,13 @@ IOFlowBase::IOFlowBase(
 				//If either of software or hardware queue is full
 				if (NVME_SQ_FULL(nvme_queue_pair, nvme_software_request_queue) || available_command_ids.size() == 0) {
 					waiting_requests.push_back(request);
+					AdmissionStats::NoteHostQueue(
+						(unsigned)nvme_software_request_queue.size(),
+						(unsigned)waiting_requests.size(), true);
 				} else {
+					AdmissionStats::NoteHostQueue(
+						(unsigned)nvme_software_request_queue.size() + 1,
+						(unsigned)waiting_requests.size(), false);
 					if (nvme_software_request_queue[*available_command_ids.begin()] != nullptr) {
 						PRINT_ERROR("Unexpteced situation in IOFlowBase! Overwriting an unhandled I/O request in the queue!")
 					} else {

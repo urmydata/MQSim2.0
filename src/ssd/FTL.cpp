@@ -20,6 +20,10 @@
 #include "GCAndWLUnitBase.h"
 #include "PreconditioningSelector.h"
 #include "Stats.h"
+#include "DeviceParameterSet.h"
+#include "KvLayoutPreconditioning.h"
+#include "FDPPlacementIdentifierType.h"
+#include <fstream>
 
 namespace SSD_Components
 {
@@ -374,7 +378,11 @@ namespace SSD_Components
 
 	void FTL::PerformPrecondition(std::vector<Utils::WorkloadStatistics*> workload_stats)
 	{
-		Address_Mapping_Unit->StoreMappingTableOnFlashAtStart();
+		const bool defer_mapping_table_store_on_flash =
+			!DeviceParameterSet::Preconditioning_Layout_File.empty();
+		if (!defer_mapping_table_store_on_flash) {
+			Address_Mapping_Unit->StoreMappingTableOnFlashAtStart();
+		}
 
 		double overall_rate = 0;
 		for (auto const &stat : workload_stats)
@@ -444,9 +452,49 @@ namespace SSD_Components
 					<< "current limitation, not a permanent one.")
 			}
 
+			std::map<LPA_type, page_status_type> lpa_set_for_preconditioning;//Stores the preconditioned LPAs
+			if (DeviceParameterSet::Enable_Bimodal_Placement
+				&& DeviceParameterSet::Preconditioning_Layout_File.empty()) {
+				PRINT_ERROR("Enable_Bimodal_Placement requires a non-empty Preconditioning_Layout_File for stream "
+					<< stat->Stream_id << ".")
+			}
+			if (!DeviceParameterSet::Preconditioning_Layout_File.empty()) {
+				LPA_type layout_mapped = 0;
+				if (ApplyKvLayoutPreconditioning(
+						DeviceParameterSet::Preconditioning_Layout_File,
+						stat->Stream_id,
+						no_of_logical_pages_in_steadystate,
+						page_no_per_block,
+						over_provisioning_ratio,
+						Address_Mapping_Unit,
+						BlockManager,
+						GC_and_WL_Unit,
+						preconditioning_seed,
+						lpa_set_for_preconditioning,
+						layout_mapped)) {
+					const PPA_type valid_user_pages = layout_mapped;
+					const double mapped_pct = usable_logical_page_capacity > 0
+						? (100.0 * static_cast<double>(valid_user_pages)
+							/ static_cast<double>(usable_logical_page_capacity))
+						: 0.0;
+					PRINT_MESSAGE("Preconditioned stream " << stat->Stream_id
+						<< " via layout file: " << no_of_logical_pages_in_steadystate
+						<< " target LPAs, mapped " << valid_user_pages << " ("
+						<< mapped_pct << "% of logical capacity)")
+					WorkloadPreconditioningRecord& record = workload_preconditioning_records_[stat->Stream_id];
+					record.Requested_total_occupancy_percent = (unsigned int)target_occupancy_percent;
+					record.Staged_application_occupancy_percent = (unsigned int)staged_percent_signed;
+					record.Background_occupancy_percent = (unsigned int)occupancy_percent;
+					record.Usable_logical_page_capacity = usable_logical_page_capacity;
+					record.Target_pages = no_of_logical_pages_in_steadystate;
+					record.Selected_pages = no_of_logical_pages_in_steadystate;
+					record.Mapped_pages = valid_user_pages;
+					continue;
+				}
+			}
+
 			//Step 1: select the LPAs that make up the initial device state
 			Utils::Address_Distribution_Type decision_dist_type = stat->Address_distribution_type;
-			std::map<LPA_type, page_status_type> lpa_set_for_preconditioning;//Stores the preconditioned LPAs
 			std::multimap<int, LPA_type, std::greater<int>> trace_lpas_sorted_histogram;//drives the CMT warm-up in Step 4
 			unsigned int hot_region_last_index_in_histogram = 0;//only meaningful for trace workloads
 			LHA_type min_lha = stat->Min_LHA;
@@ -1113,6 +1161,10 @@ namespace SSD_Components
 			record.Selected_pages = (LPA_type)lpa_set_for_preconditioning.size();
 			record.Mapped_pages = valid_user_pages;
 		}
+
+		if (defer_mapping_table_store_on_flash) {
+			Address_Mapping_Unit->StoreMappingTableOnFlashAtStart();
+		}
 	}
 	
 	void FTL::ReportResultsInXML(std::string name_prefix, Utils::XmlWriter& xmlwriter)
@@ -1402,6 +1454,40 @@ namespace SSD_Components
 			attr = "Foldback_Max_Pages_In_Flight";
 			val = std::to_string(device_stats_.Max_foldback_pages_in_flight);
 			xmlwriter.WriteAttributeStringInline(attr, val);
+		}
+
+		const bool emit_kv_stats = DeviceParameterSet::Enable_Bimodal_Placement
+			|| DeviceParameterSet::Enable_Batch_Straggler_TSU
+			|| DeviceParameterSet::Enable_Persistent_FDP
+			|| DeviceParameterSet::Enable_Deferred_TRIM
+			|| DeviceParameterSet::Enable_Proactive_ZeroCopy_Erase;
+		auto kv_attr = [&](const char* name, unsigned long v) -> bool {
+			if (!emit_kv_stats) {
+				return false;
+			}
+			xmlwriter.WriteAttributeStringInline(name, std::to_string(v));
+			return true;
+		};
+		kv_attr("KV_SWA_Padding_Pages", device_stats_.KV_SWA_Padding_Pages);
+		kv_attr("KV_SWA_Plane_Aligned_Writes", device_stats_.KV_SWA_Plane_Aligned_Writes);
+		kv_attr("KV_Bimodal_Small_Tier_Placements", device_stats_.KV_Bimodal_Small_Tier_Placements);
+		kv_attr("KV_Bimodal_Large_Tier_Placements", device_stats_.KV_Bimodal_Large_Tier_Placements);
+		kv_attr("KV_Proactive_ZeroCopy_Erases", device_stats_.KV_Proactive_ZeroCopy_Erases);
+		kv_attr("KV_Deferred_Trim_Enqueued", device_stats_.KV_Deferred_Trim_Enqueued);
+		kv_attr("KV_Deferred_Trim_Applied", device_stats_.KV_Deferred_Trim_Applied);
+		kv_attr("KV_Deferred_Trim_Superseded", device_stats_.KV_Deferred_Trim_Superseded);
+		kv_attr("KV_Trim_Invalidate_Calls", device_stats_.KV_Trim_Invalidate_Calls);
+		kv_attr("KV_Trim_GcLock_Hits", device_stats_.KV_Trim_GcLock_Hits);
+		kv_attr("KV_Trim_GcLock_Dropped", device_stats_.KV_Trim_GcLock_Dropped);
+		kv_attr("KV_Straggler_Page_Promotions", device_stats_.KV_Straggler_Page_Promotions);
+		kv_attr("KV_Straggler_Suspend_Issued", device_stats_.KV_Straggler_Suspend_Issued);
+		kv_attr("KV_Straggler_Suspend_Capped", device_stats_.KV_Straggler_Suspend_Capped);
+		kv_attr("KV_Straggler_Starvation_Cap_Hits", device_stats_.KV_Straggler_Starvation_Cap_Hits);
+		if (emit_kv_stats) {
+			for (uint16_t h = 0; h < FDPPlacementIdentifierType::HANDLE_COUNT; ++h) {
+				const std::string gc_name = "KV_GC_Page_Copies_RUH_" + std::to_string(h);
+				kv_attr(gc_name.c_str(), device_stats_.GC_page_copies_per_ruh[h]);
+			}
 		}
 
 		/* A5.6 P6-8.  Requested/background/staged occupancy and the actual

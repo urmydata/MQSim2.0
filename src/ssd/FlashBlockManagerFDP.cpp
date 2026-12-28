@@ -1,10 +1,59 @@
 
 #include "../nvm_chip/FlashMemory/PhysicalPageAddress.h"
 #include "FlashBlockManagerFDP.h"
+#include "DeviceParameterSet.h"
 #include "Stats.h"
 
 namespace SSD_Components
 {
+    static BlockPoolSlotType* ensureGcWriteFrontier(
+        PlaneBookKeepingType* plane_record,
+        int id,
+        stream_id_type stream_id,
+        uint16_t rgi,
+        uint16_t ruh)
+    {
+        if (plane_record->GC_wf[id] == nullptr) {
+            plane_record->GC_wf[id] = plane_record->getAFreeBlock(false);
+            plane_record->GC_wf[id]->Stream_id = stream_id;
+            plane_record->GC_wf[id]->reclaimGroupId = rgi;
+            plane_record->GC_wf[id]->reclaimUnitId = ruh;
+        }
+        return plane_record->GC_wf[id];
+    }
+
+    static BlockPoolSlotType* ensureTranslationWriteFrontier(
+        PlaneBookKeepingType* plane_record,
+        int id,
+        stream_id_type stream_id,
+        uint16_t rgi,
+        uint16_t ruh)
+    {
+        if (plane_record->Translation_wf[id] == nullptr) {
+            plane_record->Translation_wf[id] = plane_record->getAFreeBlock(true);
+            plane_record->Translation_wf[id]->Stream_id = stream_id;
+            plane_record->Translation_wf[id]->reclaimGroupId = rgi;
+            plane_record->Translation_wf[id]->reclaimUnitId = ruh;
+        }
+        return plane_record->Translation_wf[id];
+    }
+
+    static BlockPoolSlotType* ensureDataWriteFrontier(
+        PlaneBookKeepingType* plane_record,
+        int id,
+        stream_id_type stream_id,
+        uint16_t rgi,
+        uint16_t ruh)
+    {
+        if (plane_record->Data_wf[id] == nullptr) {
+            plane_record->Data_wf[id] = plane_record->getAFreeBlock(false);
+            plane_record->Data_wf[id]->Stream_id = stream_id;
+            plane_record->Data_wf[id]->reclaimGroupId = rgi;
+            plane_record->Data_wf[id]->reclaimUnitId = ruh;
+        }
+        return plane_record->Data_wf[id];
+    }
+
     FlashBlockManagerFDP::FlashBlockManagerFDP(
         GCAndWLUnitBase* gc_and_wl_unit,
         unsigned int max_allowed_block_erase_count,
@@ -123,18 +172,27 @@ namespace SSD_Components
                         for (unsigned int stream_cntr = 0; stream_cntr < totalConcurrentStreamsNo_; stream_cntr++) {
                             for (uint16_t ruh_id = 0; ruh_id < total_ruh; ruh_id++) {
                                 int id = managementId(stream_cntr, FDPPlacementIdentifierType::INVALID_VALUE, ruh_id);
-                                plane_manager[channelID][chipID][dieID][planeID].Data_wf[id] = plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(false);
-                                plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->Stream_id = stream_cntr;
-                                plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->reclaimGroupId = DEFAULT_RGI_;
-                                plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->reclaimUnitId = ruh_id;
-                                plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id] = plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(true);
-                                plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->Stream_id = stream_cntr;
-                                plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->reclaimGroupId = DEFAULT_RGI_;
-                                plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->reclaimUnitId = ruh_id;
-                                plane_manager[channelID][chipID][dieID][planeID].GC_wf[id] = plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(false);
-                                plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->Stream_id = stream_cntr;
-                                plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->reclaimGroupId = DEFAULT_RGI_;
-                                plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->reclaimUnitId = ruh_id;
+                                if (DeviceParameterSet::Enable_Lazy_FDP_Write_Frontiers) {
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id] = nullptr;
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id] = nullptr;
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id] = nullptr;
+                                } else {
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id] =
+                                        plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(false);
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->Stream_id = stream_cntr;
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->reclaimGroupId = DEFAULT_RGI_;
+                                    plane_manager[channelID][chipID][dieID][planeID].Data_wf[id]->reclaimUnitId = ruh_id;
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id] =
+                                        plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(true);
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->Stream_id = stream_cntr;
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->reclaimGroupId = DEFAULT_RGI_;
+                                    plane_manager[channelID][chipID][dieID][planeID].Translation_wf[id]->reclaimUnitId = ruh_id;
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id] =
+                                        plane_manager[channelID][chipID][dieID][planeID].getAFreeBlock(false);
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->Stream_id = stream_cntr;
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->reclaimGroupId = DEFAULT_RGI_;
+                                    plane_manager[channelID][chipID][dieID][planeID].GC_wf[id]->reclaimUnitId = ruh_id;
+                                }
                             }
                         }
 
@@ -189,7 +247,8 @@ namespace SSD_Components
         const int ruh = DEFAULT_RUH_;
         const int id = managementId(readTransaction->Stream_id, FDPPlacementIdentifierType::INVALID_VALUE, ruh);
         const auto& page_address = readTransaction->address;
-        const PlaneBookKeepingType* plane_record = &plane_manager[page_address.ChannelID][page_address.ChipID][page_address.DieID][page_address.PlaneID];
+        PlaneBookKeepingType* plane_record = &plane_manager[page_address.ChannelID][page_address.ChipID][page_address.DieID][page_address.PlaneID];
+        ensureDataWriteFrontier(plane_record, id, readTransaction->Stream_id, DEFAULT_RGI_, DEFAULT_RUH_);
 
         return plane_record->Data_wf[id]->Current_page_write_index + 1 == pagesPerBlock;
     }
@@ -201,6 +260,7 @@ namespace SSD_Components
         int id = managementId(readTransaction->Stream_id, FDPPlacementIdentifierType::INVALID_VALUE, ruh);
 
         PlaneBookKeepingType* plane_record = &plane_manager[page_address.ChannelID][page_address.ChipID][page_address.DieID][page_address.PlaneID];
+        ensureDataWriteFrontier(plane_record, id, readTransaction->Stream_id, DEFAULT_RGI_, DEFAULT_RUH_);
         plane_record->Valid_pages_count++;
         plane_record->Free_pages_count--;
         page_address.BlockID = plane_record->Data_wf[id]->BlockID;
@@ -249,6 +309,104 @@ namespace SSD_Components
      * immediately without re-examining anything -- re-running validateFDPInfo
      * on an ALREADY-resolved DEFAULT_RUH_ value with already_resolved=false
      * would incorrectly reject it as if a host had explicitly named RUH 10. */
+    void FlashBlockManagerFDP::AllocateDataFrontierPagePreconditioning(
+        stream_id_type streamId,
+        NVM::FlashMemory::PhysicalPageAddress& page_address,
+        const FDPPlacementIdentifierType& placement)
+    {
+        validateFDPInfo(Transaction_Source_Type::USERIO, placement.reclaimGroupIdentifier, placement.placementHandle);
+        const int ruh = placement.placementHandle == FDPPlacementIdentifierType::INVALID_VALUE
+            ? static_cast<int>(DEFAULT_RUH_) : static_cast<int>(placement.placementHandle);
+        const int rgi = placement.reclaimGroupIdentifier == FDPPlacementIdentifierType::INVALID_VALUE
+            ? static_cast<int>(DEFAULT_RGI_) : static_cast<int>(placement.reclaimGroupIdentifier);
+        const int id = managementId(streamId, rgi, ruh);
+
+        PlaneBookKeepingType* plane_record =
+            &plane_manager[page_address.ChannelID][page_address.ChipID][page_address.DieID][page_address.PlaneID];
+        ensureDataWriteFrontier(plane_record, id, streamId, static_cast<uint16_t>(rgi), static_cast<uint16_t>(ruh));
+        plane_record->Valid_pages_count++;
+        plane_record->Free_pages_count--;
+        page_address.BlockID = plane_record->Data_wf[id]->BlockID;
+        page_address.PageID = plane_record->Data_wf[id]->Current_page_write_index++;
+        programTransactionIssued(page_address);
+        /* Instantaneous preconditioning program: no PHY completion event is
+         * scheduled, so balance the issued counter now (same pattern as
+         * StoreMappingTableOnFlashAtStart's ProgramTransactionServiced). */
+        ProgramTransactionServiced(page_address);
+
+        if (plane_record->Data_wf[id]->Current_page_write_index == pagesPerBlock) {
+            plane_record->Data_wf[id] = plane_record->getAFreeBlock(false);
+            plane_record->Data_wf[id]->Stream_id = streamId;
+            plane_record->Data_wf[id]->reclaimGroupId = static_cast<uint16_t>(rgi);
+            plane_record->Data_wf[id]->reclaimUnitId = static_cast<uint16_t>(ruh);
+        }
+
+        if (plane_record->Data_wf[id]->Current_page_write_index >= pagesPerBlock) {
+            PRINT_ERROR("Free block allocation failed for Channel " << page_address.ChannelID
+                << " Chip " << page_address.ChipID
+                << " Die " << page_address.DieID
+                << " Plane " << page_address.PlaneID);
+        }
+        plane_record->checkBookkeepingCorrectness(page_address);
+    }
+
+    void FlashBlockManagerFDP::SealOpenDataFrontiersPreconditioning()
+    {
+        for (unsigned int channelID = 0; channelID < channelCount; channelID++) {
+            for (unsigned int chipID = 0; chipID < chipsPerChannel; chipID++) {
+                for (unsigned int dieID = 0; dieID < diesPerChip; dieID++) {
+                    for (unsigned int planeID = 0; planeID < planesPerDie; planeID++) {
+                        PlaneBookKeepingType* plane_record = &plane_manager[channelID][chipID][dieID][planeID];
+                        for (unsigned int id = 0; id < plane_record->AllocationGroupCount; id++) {
+                            BlockPoolSlotType* frontier = plane_record->Data_wf[id];
+                            if (frontier == nullptr || frontier->Current_page_write_index == 0) {
+                                continue;
+                            }
+                            NVM::FlashMemory::PhysicalPageAddress target;
+                            target.ChannelID = static_cast<flash_channel_ID_type>(channelID);
+                            target.ChipID = static_cast<flash_chip_ID_type>(chipID);
+                            target.DieID = static_cast<flash_die_ID_type>(dieID);
+                            target.PlaneID = static_cast<flash_plane_ID_type>(planeID);
+                            target.BlockID = frontier->BlockID;
+                            while (frontier->Current_page_write_index < pagesPerBlock) {
+                                target.PageID = frontier->Current_page_write_index++;
+                                InvalidatePageInPreconditioning(target);
+                            }
+                            plane_record->Data_wf[id] = plane_record->getAFreeBlock(false);
+                            plane_record->Data_wf[id]->Stream_id = frontier->Stream_id;
+                            plane_record->Data_wf[id]->reclaimGroupId = frontier->reclaimGroupId;
+                            plane_record->Data_wf[id]->reclaimUnitId = frontier->reclaimUnitId;
+                            plane_record->checkBookkeepingCorrectness(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    NVM::FlashMemory::PhysicalPageAddress FlashBlockManagerFDP::InvalidateDataFrontierPageForSwaPadding(
+        stream_id_type streamId,
+        uint16_t ruh,
+        const NVM::FlashMemory::PhysicalPageAddress& plane_address)
+    {
+        const int id = managementId(streamId, DEFAULT_RGI_, ruh);
+        PlaneBookKeepingType* plane_record =
+            &plane_manager[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID];
+        ensureDataWriteFrontier(plane_record, id, streamId, DEFAULT_RGI_, ruh);
+        NVM::FlashMemory::PhysicalPageAddress target(plane_address);
+        target.BlockID = plane_record->Data_wf[id]->BlockID;
+        target.PageID = plane_record->Data_wf[id]->Current_page_write_index++;
+        InvalidatePageInPreconditioning(target);
+        if (plane_record->Data_wf[id]->Current_page_write_index == pagesPerBlock) {
+            plane_record->Data_wf[id] = plane_record->getAFreeBlock(false);
+            plane_record->Data_wf[id]->Stream_id = streamId;
+            plane_record->Data_wf[id]->reclaimGroupId = DEFAULT_RGI_;
+            plane_record->Data_wf[id]->reclaimUnitId = ruh;
+        }
+        plane_record->checkBookkeepingCorrectness(target);
+        return target;
+    }
+
     void FlashBlockManagerFDP::ResolveForegroundPlacementIdentifier(NVMTransactionFlashWR* transaction)
     {
         if (transaction->fdpPlacementValidated) {
@@ -284,6 +442,7 @@ namespace SSD_Components
         int id = managementId(flashWriteTransaction->Stream_id, rgi, ruh);
 
         PlaneBookKeepingType* plane_record = &plane_manager[flashWriteTransaction->address.ChannelID][flashWriteTransaction->address.ChipID][flashWriteTransaction->address.DieID][flashWriteTransaction->address.PlaneID];
+        ensureDataWriteFrontier(plane_record, id, flashWriteTransaction->Stream_id, static_cast<uint16_t>(rgi), static_cast<uint16_t>(ruh));
         plane_record->Valid_pages_count++;
         plane_record->Free_pages_count--;
         flashWriteTransaction->address.BlockID = plane_record->Data_wf[id]->BlockID;
@@ -470,6 +629,7 @@ namespace SSD_Components
         {
         case RUHIsolationModes::INITIALLY_ISOLATED:
             id = managementId(flashWriteTransaction->Stream_id, DEFAULT_RGI_, DEFAULT_RUH_);
+            ensureGcWriteFrontier(plane_record, id, flashWriteTransaction->Stream_id, DEFAULT_RGI_, DEFAULT_RUH_);
             flashWriteTransaction->address.BlockID = plane_record->GC_wf[id]->BlockID;
             flashWriteTransaction->address.PageID = plane_record->GC_wf[id]->Current_page_write_index++;
             /* A GC copy is a program in flight on this block too: CanExecuteGcWl must see it,
@@ -488,6 +648,7 @@ namespace SSD_Components
             break;
         case RUHIsolationModes::PERSISTENTLY_ISOLATED:
             id = managementId(flashWriteTransaction->Stream_id, oldRgi, oldRuh);
+            ensureGcWriteFrontier(plane_record, id, flashWriteTransaction->Stream_id, static_cast<uint16_t>(oldRgi), static_cast<uint16_t>(oldRuh));
             flashWriteTransaction->address.BlockID = plane_record->GC_wf[id]->BlockID;
             flashWriteTransaction->address.PageID = plane_record->GC_wf[id]->Current_page_write_index++;
             /* A GC copy is a program in flight on this block too: CanExecuteGcWl must see it,
@@ -547,6 +708,7 @@ namespace SSD_Components
         }
 
         PlaneBookKeepingType* plane_record = &plane_manager[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID];
+        ensureDataWriteFrontier(plane_record, id, streamId, static_cast<uint16_t>(rgi), static_cast<uint16_t>(ruh));
         if (plane_record->Data_wf[id]->Current_page_write_index > 0) {
             PRINT_ERROR("Illegal operation: the AllocatePagesAndInvalidateRemainingPreconditioning function should be executed for an erased block!")
         }
@@ -593,6 +755,7 @@ namespace SSD_Components
         int id = managementId(transaction->Stream_id, rgi, ruh);
 
         PlaneBookKeepingType* plane_record = &plane_manager[transaction->address.ChannelID][transaction->address.ChipID][transaction->address.DieID][transaction->address.PlaneID];
+        ensureTranslationWriteFrontier(plane_record, id, transaction->Stream_id, static_cast<uint16_t>(rgi), static_cast<uint16_t>(ruh));
         plane_record->Valid_pages_count++;
         plane_record->Free_pages_count--;
         transaction->address.BlockID = plane_record->Translation_wf[id]->BlockID;
@@ -681,6 +844,9 @@ namespace SSD_Components
             if (RuhIsolationMode_ == RUHIsolationModes::INITIALLY_ISOLATED) {
                 id = managementId(transaction->Stream_id, DEFAULT_RGI_, DEFAULT_RUH_);
             }
+            if (plane_record->GC_wf[id] == nullptr) {
+                return;
+            }
             currentWordLineIndex = plane_record->GC_wf[id]->Current_page_write_index / oneShotBundleSize;
             if (transaction->address.BlockID != plane_record->GC_wf[id]->BlockID
                 || currentWordLineIndex != transactionWordLineId)
@@ -714,6 +880,9 @@ namespace SSD_Components
 
             break;
         case Transaction_Source_Type::MAPPING:
+            if (plane_record->Translation_wf[id] == nullptr) {
+                return;
+            }
             currentWordLineIndex = plane_record->Translation_wf[id]->Current_page_write_index / oneShotBundleSize;
             if (transaction->address.BlockID != plane_record->Translation_wf[id]->BlockID
                 || currentWordLineIndex != transactionWordLineId)

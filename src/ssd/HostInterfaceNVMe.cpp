@@ -1,6 +1,9 @@
 #include <stdexcept>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
 #include "../sim/Engine.h"
 #include "HostInterfaceNVMe.h"
 #include "../communication/CommunicationDefinitions.h"
@@ -9,6 +12,8 @@
 #include "NVMTransactionFlashRD.h"
 #include "NVMTransactionFlashWR.h"
 #include "ZoneManager.h"
+#include "DeviceParameterSet.h"
+#include "AdmissionStats.h"
 
 namespace SSD_Components
 {
@@ -75,8 +80,9 @@ inline void InputStreamManagerNVMe::SubmissionQueueTailPointerUpdate(stream_id_t
 	 * reflecting one unfetched command. */
 	((InputStreamNVMe *)input_streams[stream_id])->Submission_backlog++;
 
-	if (((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests < Queue_fetch_size
-		&& host_interface->CanAcceptMoreUserIO())
+	const bool window_full = ((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests >= Queue_fetch_size;
+	const bool cache_reject = !host_interface->CanAcceptMoreUserIO();
+	if (!window_full && !cache_reject)
 	{
 			host_interface->request_fetch_unit->FetchNextRequest(stream_id);
 			((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests++;
@@ -86,10 +92,18 @@ inline void InputStreamManagerNVMe::SubmissionQueueTailPointerUpdate(stream_id_t
 			{ //Circular queue implementation
 				((InputStreamNVMe *)input_streams[stream_id])->Submission_head = 0;
 			}
+			AdmissionStats::NoteDoorbell(
+				((InputStreamNVMe *)input_streams[stream_id])->Submission_backlog,
+				((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests,
+				PendingCount(), true, false, false);
 	}
 	else
 	{
 		AddPendingStream(stream_id);
+		AdmissionStats::NoteDoorbell(
+			((InputStreamNVMe *)input_streams[stream_id])->Submission_backlog,
+			((InputStreamNVMe *)input_streams[stream_id])->InProgressRequests,
+			PendingCount(), false, window_full, cache_reject);
 	}
 }
 
@@ -114,6 +128,10 @@ inline void InputStreamManagerNVMe::CompletionQueueHeadPointerUpdate(stream_id_t
 		UserRequest *request = stream->Completed_user_requests.front();
 		stream->Completed_user_requests.pop_front();
 		informHostRequestCompleted(stream_id, request);
+		if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement)
+			&& host_interface->GetDataCacheManager() != nullptr) {
+			host_interface->GetDataCacheManager()->NotifyKvUserRequestCompleted(request);
+		}
 		if (host_interface->ShouldDeleteUserRequestAfterCompletion(request)) {
 			DELETE_REQUEST_NVME(request);
 		}
@@ -158,13 +176,59 @@ inline void InputStreamManagerNVMe::HandleArrivedWriteData(UserRequest *request)
 	host_interface->broadcastUserRequestArrivalSignal(request);
 }
 
+namespace {
+void logKvStageRow(const UserRequest* request)
+{
+	const char* path = std::getenv("MQSIM_KV_STAGE_LOG");
+	if (path == nullptr || path[0] == '\0' || request == nullptr) {
+		return;
+	}
+	static std::mutex mu;
+	static std::ofstream out;
+	static bool opened = false;
+	std::lock_guard<std::mutex> lock(mu);
+	if (!opened) {
+		out.open(path, std::ios::out | std::ios::trunc);
+		if (out.is_open()) {
+			out << "request_id,batch_id,op,size_class,lba,sectors,arrival_ns,ftl_arrive_ns,staging_done_ns,"
+				"nand_issue_ns,nand_complete_ns,gc_wait_ns,suspend_ns,serviced_ns\n";
+		}
+		opened = true;
+	}
+	if (!out.is_open()) {
+		return;
+	}
+	const char* op = "WRITE";
+	if (request->type == UserRequestType::READ) {
+		op = "READ";
+	} else if (request->type == UserRequestType::TRIM) {
+		op = "TRIM";
+	}
+	const char* sc = "OTHER";
+	switch (request->kvSizeClass) {
+	case KvSizeClass::CSA: sc = "CSA"; break;
+	case KvSizeClass::SWA: sc = "SWA"; break;
+	default: break;
+	}
+	out << request->ID << "," << request->kvBatchId << "," << op << "," << sc << ","
+		<< request->Start_LBA << "," << request->sizeInSectors << ","
+		<< request->statInitiationTime << ","
+		<< request->kvFtlArriveNs << "," << request->kvStagingDoneNs << ","
+		<< request->kvNandIssueNs << "," << request->kvNandCompleteNs << ","
+		<< request->kvGcWaitNs << "," << request->kvSuspendNs << ","
+		<< Simulator->Time() << "\n";
+}
+} // namespace
+
 inline void InputStreamManagerNVMe::HandleServicedRequest(UserRequest *request)
 {
+	logKvStageRow(request);
 	stream_id_type stream_id = request->streamId;
 	InputStreamNVMe *stream = (InputStreamNVMe *)input_streams[stream_id];
 	unsigned int in_flight_before_completion = stream->InProgressRequests;
 	((InputStreamNVMe *)input_streams[request->streamId])->Waiting_user_requests.remove(request);
 	stream->InProgressRequests--;
+	AdmissionStats::NoteCompletion(stream->Submission_backlog, PendingCount());
 
 	DEBUG("** Host Interface: Request #" << request->ID << " from stream #" << request->streamId << " is finished")
 
@@ -199,6 +263,10 @@ void InputStreamManagerNVMe::CompleteRequestToHost(UserRequest *request)
 	}
 
 	informHostRequestCompleted(stream_id, request); //Completion queue is not full, so the device can DMA the completion queue entry to the host
+	if ((DeviceParameterSet::Enable_Batch_Straggler_TSU || DeviceParameterSet::Enable_Bimodal_Placement)
+		&& host_interface->GetDataCacheManager() != nullptr) {
+		host_interface->GetDataCacheManager()->NotifyKvUserRequestCompleted(request);
+	}
 	if (host_interface->ShouldDeleteUserRequestAfterCompletion(request)) {
 		DELETE_REQUEST_NVME(request);
 	}
@@ -513,11 +581,25 @@ void InputStreamManagerNVMe::segmentUserRequest(UserRequest *user_request)
 		lsa = lsa + transaction_size;
 		handled_sectors_count += transaction_size;
 	}
+	if (!user_request->transactionList.empty()) {
+		const unsigned int page_total = static_cast<unsigned int>(user_request->transactionList.size());
+		for (NVMTransaction* tr : user_request->transactionList) {
+			tr->copyKvMetadataFromUserRequest(user_request);
+			if (user_request->type == UserRequestType::WRITE) {
+				tr->kvPagesTotal = page_total;
+			}
+		}
+	}
 }
 
 bool InputStreamManagerNVMe::HasPendingStream()
 {
 	return pendingHostRequests_.size() > 0;
+}
+
+unsigned int InputStreamManagerNVMe::PendingCount() const
+{
+	return (unsigned int)pendingHostRequests_.size();
 }
 
 void InputStreamManagerNVMe::AddPendingStream(stream_id_type streamId)
@@ -602,6 +684,11 @@ void RequestFetchUnitNVMe::ProcessPcieReadMessage(uint64_t address, void *payloa
 		new_request->priorityClass = mgr->GetPriorityClass(new_request->streamId);
 		new_request->statInitiationTime = Simulator->Time();
 		SubmissionQueueEntry *sqe = (SubmissionQueueEntry *)payload;
+		{
+			bool kvHint = false;
+			SqeGetKvMetadata(sqe, new_request->kvBatchId, new_request->kvSizeClass, kvHint);
+			(void)kvHint;
+		}
 		new_request->backendTargetSsdId = sqe->Command_specific[3];
 		switch (sqe->Opcode)
 		{
@@ -637,8 +724,13 @@ void RequestFetchUnitNVMe::ProcessPcieReadMessage(uint64_t address, void *payloa
 			new_request->Start_LBA = ((LHA_type)sqe->Command_specific[1]) << 32 | (LHA_type)sqe->Command_specific[0]; //Command Dword 10 and Command Dword 11
 			new_request->sizeInSectors = sqe->Command_specific[2] & (LHA_type)(0x0000ffff);
 			new_request->sizeInByte = new_request->sizeInSectors * SECTOR_SIZE_IN_BYTE;
-			new_request->fdpPlacementIdentifier.reclaimGroupIdentifier = sqe->Command_specific[4];
-			new_request->fdpPlacementIdentifier.placementHandle = sqe->Command_specific[5];
+			if (SqeKvHintPresent(sqe)) {
+				new_request->fdpPlacementIdentifier.reclaimGroupIdentifier = 0;
+				new_request->fdpPlacementIdentifier.placementHandle = static_cast<uint16_t>(sqe->Command_specific[5]);
+			} else {
+				new_request->fdpPlacementIdentifier.reclaimGroupIdentifier = sqe->Command_specific[4];
+				new_request->fdpPlacementIdentifier.placementHandle = sqe->Command_specific[5];
+			}
 			break;
 		default:
 			throw std::invalid_argument("NVMe command is not supported!");
@@ -867,8 +959,14 @@ void HostInterfaceNVMe::HandleFreeSlotAvailableInCache(stream_id_type streamId)
 void HostInterfaceNVMe::FetchPendingRequests(stream_id_type)
 {
 	InputStreamManagerNVMe* mgr = static_cast<InputStreamManagerNVMe*>(input_stream_manager);
-	if (!mgr->HasPendingStream())
+	if (!mgr->HasPendingStream()) {
+		unsigned backlog_sum = 0;
+		for (unsigned int i = 0; i < RegisteredStreamCount(); i++) {
+			backlog_sum += static_cast<InputStreamNVMe*>(input_stream_manager->GetInputStream(i))->Submission_backlog;
+		}
+		AdmissionStats::NotePendingFetch(false, backlog_sum == 0, false, false, false, backlog_sum, 0);
 		return;
+	}
 
 	stream_id_type stream_id = mgr->GetNextPendingStream();
 	InputStreamNVMe* stream = static_cast<InputStreamNVMe*>(input_stream_manager->GetInputStream(stream_id));
@@ -891,8 +989,14 @@ void HostInterfaceNVMe::FetchPendingRequests(stream_id_type)
 		if (stream->Submission_head == stream->Submission_queue_size) {
 			stream->Submission_head = 0;
 		}
+		AdmissionStats::NotePendingFetch(true, false, false, false, true,
+			stream->Submission_backlog, mgr->PendingCount());
 		return;
 	}
+	AdmissionStats::NotePendingFetch(true, stream->Submission_backlog == 0,
+		stream->InProgressRequests >= mgr->Queue_fetch_size,
+		!CanAcceptMoreUserIO(), false,
+		stream->Submission_backlog, mgr->PendingCount());
 
 
 	/*

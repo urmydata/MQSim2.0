@@ -2,6 +2,7 @@
 #include <vector>
 #include <set>
 #include "GCAndWLUnitPageLevel.h"
+#include "AdmissionStats.h"
 #include "FlashBlockManagerBase.h"
 #include "AddressMappingUnitBase.h"
 #include "TSUBase.h"
@@ -69,6 +70,7 @@ namespace SSD_Components
 	bool GCAndWLUnitPageLevel::GCIsInUrgentMode(const NVM::FlashMemory::FlashChip* chip)
 	{
 		if (!preemptible_gc_enabled) {
+			AdmissionStats::NoteUrgentGc(chip->ChannelID, chip->ChipID, true);
 			return true;
 		}
 
@@ -77,11 +79,14 @@ namespace SSD_Components
 		for (unsigned int die_id = 0; die_id < die_no_per_chip; die_id++) {
 			for (unsigned int plane_id = 0; plane_id < plane_no_per_die; plane_id++) {
 				addr.DieID = die_id; addr.PlaneID = plane_id;
-				if (block_manager->GetPoolSize(addr) < block_pool_gc_hard_threshold)
+				if (block_manager->GetPoolSize(addr) < block_pool_gc_hard_threshold) {
+					AdmissionStats::NoteUrgentGc(chip->ChannelID, chip->ChipID, true);
 					return true;
+				}
 			}
 		}
 
+		AdmissionStats::NoteUrgentGc(chip->ChannelID, chip->ChipID, false);
 		return false;
 	}
 

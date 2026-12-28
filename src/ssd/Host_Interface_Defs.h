@@ -5,6 +5,7 @@
 #include <string>
 #include "../communication/CommunicationDefinitions.h"
 #include "Host_Interface_NVMe_Priorities.h"
+#include "KvWorkloadHints.h"
 
 enum class HostInterface_Types { SATA, NVME };
 
@@ -123,5 +124,42 @@ struct SubmissionQueueEntry
 	uint64_t PRP_entry_2;
 	uint32_t Command_specific[6];
 };
+
+/* KV trace metadata is packed into NVMe fields that stock workloads leave zero
+ * (Reserved + Metadata_pointer_1) so SubmissionQueueEntry stays byte-identical
+ * to upstream for B0 regression parity.
+ *
+ * Bit 1 of Metadata_pointer_1 means the size class was written explicitly.
+ * KvSizeClass::CSA is 0, the same value a stock command leaves in those bits,
+ * so a missing class cannot be read back as CSA. A command with the present
+ * bit clear stays KvSizeClass::OTHER, and the size threshold classifies it. */
+inline void SqeSetKvMetadata(SubmissionQueueEntry* sqe, uint64_t batchId,
+	SSD_Components::KvSizeClass sizeClass, bool hintPresent)
+{
+	sqe->Reserved = batchId;
+	sqe->Metadata_pointer_1 =
+		(static_cast<uint64_t>(static_cast<uint8_t>(sizeClass)) << 8)
+		| 2u
+		| (hintPresent ? 1u : 0u);
+}
+
+inline void SqeGetKvMetadata(const SubmissionQueueEntry* sqe, uint64_t& batchId,
+	SSD_Components::KvSizeClass& sizeClass, bool& hintPresent)
+{
+	batchId = sqe->Reserved;
+	const uint64_t meta = sqe->Metadata_pointer_1;
+	if ((meta & 2u) == 0) {
+		sizeClass = SSD_Components::KvSizeClass::OTHER;
+		hintPresent = false;
+		return;
+	}
+	sizeClass = static_cast<SSD_Components::KvSizeClass>(static_cast<uint8_t>((meta >> 8) & 0xffu));
+	hintPresent = (meta & 1u) != 0;
+}
+
+inline bool SqeKvHintPresent(const SubmissionQueueEntry* sqe)
+{
+	return (sqe->Metadata_pointer_1 & 2u) != 0 && (sqe->Metadata_pointer_1 & 1u) != 0;
+}
 
 #endif // !NVME_DEFINISIONS_H

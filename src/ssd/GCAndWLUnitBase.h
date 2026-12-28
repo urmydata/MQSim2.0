@@ -2,6 +2,7 @@
 #define GCANDWLUNITBASE_H
 
 #include <queue>
+#include <set>
 #include "../sim/SimObject.h"
 #include "../nvm_chip/FlashMemory/FlashChip.h"
 #include "../nvm_chip/FlashMemory/PhysicalPageAddress.h"
@@ -132,7 +133,11 @@ namespace SSD_Components
 		 * machinery) but is not related to this class by inheritance, so `tsu`
 		 * being `protected` above is otherwise unreachable from it. */
 		TSUBase* GetTsu() const { return tsu; }
+		void TryProactiveZeroCopyErase(NVM::FlashMemory::FlashChip* chip);
+		void RegisterProactiveZeroCopyCandidate(const NVM::FlashMemory::PhysicalPageAddress& page_address);
 	protected:
+		std::set<uint64_t> proactive_zero_copy_candidates_;
+		static uint64_t EncodeBlockAddress(const NVM::FlashMemory::PhysicalPageAddress& page_address);
 		GC_Block_Selection_Policy_Type block_selection_policy;
 		AddressMappingUnitBase* address_mapping_unit;
 		FlashBlockManagerBase* block_manager;

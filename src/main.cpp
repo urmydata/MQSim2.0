@@ -4,6 +4,7 @@
 #include <ctime>
 #include <string>
 #include <cstring>
+#include <filesystem>
 #include "ssd/SSD_Defs.h"
 #include "ExecutionParameterSet.h"
 #include "ssd/SSDDevice.h"
@@ -18,6 +19,14 @@
 #include "ssd/DeviceParameterSet.h"
 #include "ssd/PslcCapacityModel.h"
 #include "nvm_chip/FlashMemory/FlashParameterSet.h"
+#include "ssd/HostInterfaceBase.h"
+#include "ssd/FTL.h"
+#include "ssd/AddressMappingUnitPageLevel.h"
+#include "ssd/DataCacheManagerFlashSimple.h"
+#include "ssd/HostInterfaceNVMe.h"
+#include "ssd/NVMPHYONFI.h"
+#include "nvm_chip/FlashMemory/FlashChip.h"
+#include "sim/Engine.h"
 
 using namespace std;
 
@@ -311,7 +320,79 @@ std::vector<std::vector<IOFlowParameterSet*>*>* read_workload_definitions(const 
 	return io_scenarios;
 }
 
-static void PrintQuiescenceDiagnostics(StorageSubsystem* ss);
+static size_t PrintQuiescenceDiagnostics(StorageSubsystem* ss);
+static void DumpAndAppendPhyDieStateH1(SSD_Components::FTL* ftl);
+
+static void PrintBimodalWaitForGraph(StorageSubsystem* ss, const std::string& output_path)
+{
+	SSD_Components::HostInterfaceBase* hi = ss->GetHostInterface();
+	SSDDevice* dev = dynamic_cast<SSDDevice*>(ss);
+	if (hi == nullptr || dev == nullptr) {
+		return;
+	}
+	SSD_Components::FTL* ftl = dynamic_cast<SSD_Components::FTL*>(dev->GetFirmware());
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(std::filesystem::path(output_path).parent_path(), ec);
+	}
+	std::ofstream out(output_path);
+	if (!out) {
+		cout << "Wait-for graph: could not open " << output_path << endl;
+		return;
+	}
+	out << "## Bimodal wait-for graph (quiescence)\n";
+	if (ftl != nullptr && ftl->Address_Mapping_Unit != nullptr) {
+		ftl->Address_Mapping_Unit->DumpBimodalStagingWaitGraph(out);
+	}
+	SSD_Components::DataCacheManagerBase* cache = hi->GetDataCacheManager();
+	if (cache != nullptr) {
+		cache->DumpStagingWaitGraph(out);
+	}
+	out << "### Stuck / waiting host writes (NVMe)\n";
+	SSD_Components::InputStreamManagerNVMe* mgr = dynamic_cast<SSD_Components::InputStreamManagerNVMe*>(hi->GetInputStreamManager());
+	size_t stuck_large = 0;
+	if (mgr != nullptr) {
+		for (size_t stream_id = 0; stream_id < mgr->GetInputStreamCount(); stream_id++) {
+			SSD_Components::InputStreamNVMe* stream = dynamic_cast<SSD_Components::InputStreamNVMe*>(
+				mgr->GetInputStream((stream_id_type)stream_id));
+			if (stream == nullptr) {
+				continue;
+			}
+			for (SSD_Components::UserRequest* req : stream->Waiting_user_requests) {
+				const size_t txn_remain = req->transactionList.size();
+				const bool large_swa = req->type == SSD_Components::UserRequestType::WRITE
+					&& req->kvSizeClass == SSD_Components::KvSizeClass::SWA;
+				if (large_swa && txn_remain > 1) {
+					stuck_large++;
+				}
+				out << "  waiting id=" << req->ID << " kv_class=" << (int)req->kvSizeClass
+					<< " size_bytes=" << req->sizeInByte << " txn_remain=" << txn_remain
+					<< " sectorsServicedInCache=" << req->sectorsServicedInCache
+					<< " waits_on=";
+				if (txn_remain == req->sizeInByte / SECTOR_SIZE_IN_BYTE || req->sectorsServicedInCache == 0) {
+					out << "STAGING_FULL_OR_CAP";
+				} else {
+					out << "STAGING_PARTIAL";
+				}
+				if (!ftl->Address_Mapping_Unit) {
+					out << "\n";
+					continue;
+				}
+				auto* amu = dynamic_cast<SSD_Components::AddressMappingUnitPageLevel*>(ftl->Address_Mapping_Unit);
+				if (amu != nullptr) {
+					out << " (see SWA placement dump above for req=" << req->ID << ")";
+				}
+				out << "\n";
+			}
+		}
+	}
+	out << "### Hypothesis (a)-(c) notes\n";
+	out << "  (c) max_object_bytes ~8.59MiB >> staging_pool="
+		<< DeviceParameterSet::Write_Staging_SRAM_Capacity << " — objects require chunked admission.\n";
+	out << "  stuck_multi_page_swa_waiting=" << stuck_large << "\n";
+	out.close();
+	cout << "Wrote bimodal wait-for graph to " << output_path << endl;
+}
 
 void collect_results(StorageSubsystem* ss, HostSystem& host, const char* output_file_path)
 {
@@ -513,7 +594,22 @@ void collect_results(StorageSubsystem* ss, HostSystem& host, const char* output_
 		}
 	}
 	if (!incomplete_flows.empty()) {
-		PrintQuiescenceDiagnostics(ss);
+		const size_t host_backlog = PrintQuiescenceDiagnostics(ss);
+		if (DeviceParameterSet::Enable_Bimodal_Placement) {
+			const std::string graph_path = "/workspace/experiments/kv_ssd/generated/quiescence_wait_graph.txt";
+			PrintBimodalWaitForGraph(ss, graph_path);
+			if (SSD_Components::DataCacheManagerBase* cache = ss->GetHostInterface()->GetDataCacheManager()) {
+				cout << "--- staging wait-for graph (stdout) ---" << endl;
+				cache->DumpStagingWaitGraph(cout);
+				cout << "--- end staging graph ---" << endl;
+			}
+		}
+		if (host_backlog > 0) {
+			cout << "ERROR: Host-interface deadlock: " << host_backlog
+				<< " NVMe command(s) fetched into Submission_backlog were never admitted while the "
+				<< "event queue drained -- this is a simulator/backpressure deadlock, not a legitimate stop."
+				<< endl;
+		}
 		PRINT_ERROR("Simulation reached a quiescent state (empty event queue) with requests that were "
 			"generated but never reached a terminal state -- this is lost admitted work, not an "
 			"intentional stop. The result XML above was still written for forensic inspection. "
@@ -540,16 +636,16 @@ void collect_results(StorageSubsystem* ss, HostSystem& host, const char* output_
  * so a request stuck here would be invisible to that diagnostic entirely.
  * Read-only: GetInputStream/GetInputStreamManager/HasPendingStream are all
  * pre-existing accessors; nothing here is written. */
-static void PrintHostInterfaceBacklog(SSD_Components::HostInterfaceBase* hi)
+static size_t PrintHostInterfaceBacklog(SSD_Components::HostInterfaceBase* hi)
 {
 	if (hi == nullptr) {
-		return;
+		return 0;
 	}
 	SSD_Components::InputStreamManagerNVMe* mgr = dynamic_cast<SSD_Components::InputStreamManagerNVMe*>(hi->GetInputStreamManager());
 	if (mgr == nullptr) {
 		cout << "Host-interface diagnostics: not an NVMe input stream manager; "
 			"detailed backlog accounting is not available for it." << endl;
-		return;
+		return 0;
 	}
 	size_t total_backlog = 0, total_waiting = 0, total_in_progress = 0;
 	for (size_t stream_id = 0; stream_id < mgr->GetInputStreamCount(); stream_id++) {
@@ -572,23 +668,77 @@ static void PrintHostInterfaceBacklog(SSD_Components::HostInterfaceBase* hi)
 	cout << "  total InProgressRequests (device-side in-flight slots in use): " << total_in_progress << endl;
 	cout << "  a pending stream is still registered for retry: " << (mgr->HasPendingStream() ? "YES" : "NO") << endl;
 	cout << "  CanAcceptMoreUserIO() right now: " << (hi->CanAcceptMoreUserIO() ? "TRUE" : "FALSE") << endl;
+	return total_backlog;
 }
 
-static void PrintQuiescenceDiagnostics(StorageSubsystem* ss)
+static void DumpAndAppendPhyDieStateH1(SSD_Components::FTL* ftl)
 {
-	PrintHostInterfaceBacklog(ss->GetHostInterface());
+	if (ftl == nullptr || ftl->PHY == nullptr) {
+		return;
+	}
+	std::ostringstream buf;
+	buf << "\n### H1 PHY outstanding die dump (sim_time=" << Simulator->Time() << ")\n\n";
+	buf << "unmatched_finish_events=" << NVM::FlashMemory::FlashChip::UnmatchedFinishEventCount() << "\n\n";
+	for (unsigned int ch = 0; ch < DeviceParameterSet::Flash_Channel_Count; ch++) {
+		for (unsigned int c = 0; c < DeviceParameterSet::Chip_No_Per_Channel; c++) {
+			NVM::FlashMemory::FlashChip* chip = ftl->PHY->GetChip(ch, c);
+			if (ftl->PHY->GetChipStatus(chip) == SSD_Components::ChipStatus::IDLE
+				&& !ftl->PHY->HasSuspendedCommand(chip)) {
+				continue;
+			}
+			chip->DumpOutstandingDieDiagnostics(buf);
+			buf << "\n";
+		}
+	}
+	const std::string block = buf.str();
+	cout << block;
+	const char* resultsPath = std::getenv("MQSIM_PHASE1_RESULTS_MD");
+	if (resultsPath != nullptr && resultsPath[0] != '\0') {
+		std::ofstream out(resultsPath, std::ios::app);
+		if (out) {
+			out << block;
+		}
+	}
+}
+
+static size_t PrintQuiescenceDiagnostics(StorageSubsystem* ss)
+{
+	const size_t host_backlog = PrintHostInterfaceBacklog(ss->GetHostInterface());
 
 	SSDDevice* dev = dynamic_cast<SSDDevice*>(ss);
 	if (dev == nullptr) {
 		cout << "Quiescence diagnostics: topology is not a single SSDDevice; "
 			"detailed per-plane accounting is not available for it." << endl;
-		return;
+		return host_backlog;
 	}
 	SSD_Components::FTL* ftl = dynamic_cast<SSD_Components::FTL*>(dev->GetFirmware());
 	if (ftl == nullptr || ftl->Address_Mapping_Unit == nullptr || ftl->GC_and_WL_Unit == nullptr || ftl->BlockManager == nullptr) {
 		cout << "Quiescence diagnostics: device firmware is not a fully constructed FTL; "
 			"detailed per-plane accounting is not available for it." << endl;
-		return;
+		return host_backlog;
+	}
+	const bool hopw = ftl->HasOutstandingPhysicalWork();
+	cout << "  HasOutstandingPhysicalWork: " << (hopw ? "YES" : "NO") << endl;
+	const bool tsu_out = ftl->TSU != nullptr && ftl->TSU->HasOutstandingTransactions();
+	const bool phy_out = ftl->PHY != nullptr && ftl->PHY->HasOutstandingPhysicalCommands();
+	const bool gc_out = ftl->BlockManager->HasOutstandingGcOrFoldbackWork();
+	const bool overfull_out = ftl->Address_Mapping_Unit->HasAnyOverfullPendingTransactions();
+	const bool cmt_out = ftl->Address_Mapping_Unit->TotalBarrierAndCmtWaiterCount() > 0;
+	cout << "  HasOutstandingPhysicalWork subterms:" << endl;
+	cout << "    TSU->HasOutstandingTransactions(): " << (tsu_out ? "YES" : "NO") << endl;
+	cout << "    PHY->HasOutstandingPhysicalCommands(): " << (phy_out ? "YES" : "NO") << endl;
+	cout << "    BlockManager->HasOutstandingGcOrFoldbackWork(): " << (gc_out ? "YES" : "NO") << endl;
+	cout << "    Address_Mapping_Unit->HasAnyOverfullPendingTransactions(): " << (overfull_out ? "YES" : "NO") << endl;
+	cout << "    Address_Mapping_Unit->TotalBarrierAndCmtWaiterCount()>0: " << (cmt_out ? "YES" : "NO") << endl;
+	if (hopw) {
+		if (phy_out) {
+			cout << "  quiescence classifier: H1 (PHY outstanding — stale COMMAND_FINISHED / die bookkeeping)" << endl;
+			cout << "  FlashChip unmatched COMMAND_FINISHED events (lifetime): "
+				<< NVM::FlashMemory::FlashChip::UnmatchedFinishEventCount() << endl;
+			DumpAndAppendPhyDieStateH1(ftl);
+		} else if (tsu_out) {
+			cout << "  quiescence classifier: H2 (TSU queued, PHY idle — queue selection / lost Schedule)" << endl;
+		}
 	}
 
 	size_t total_overfull_reads = 0, total_overfull_writes = 0;
@@ -643,6 +793,48 @@ static void PrintQuiescenceDiagnostics(StorageSubsystem* ss)
 							<< " full_with_garbage=" << n_full_has_garbage
 							<< " full_all_valid_no_garbage=" << n_full_no_garbage
 							<< " free=" << free_pool << endl;
+						if (!has_victim && n_full_has_garbage > 0) {
+							unsigned int unsafe_prog = 0, unsafe_gcwl = 0, unsafe_erasing = 0;
+							unsigned int eligible = 0;
+							for (unsigned int bid = 0; bid < FlashParameterSet::Block_No_Per_Plane; bid++) {
+								const SSD_Components::BlockPoolSlotType& b = pbke->Blocks[bid];
+								if (b.Current_page_write_index != FlashParameterSet::Page_No_Per_Block
+									|| b.Invalid_page_count == 0) {
+									continue;
+								}
+								bool is_frontier = false;
+								for (unsigned int g = 0; g < pbke->AllocationGroupCount; g++) {
+									if (pbke->Data_wf[g] == &b || pbke->GC_wf[g] == &b
+										|| pbke->Translation_wf[g] == &b) {
+										is_frontier = true;
+										break;
+									}
+								}
+								if (is_frontier) {
+									continue;
+								}
+								if (pbke->Ongoing_erase_operations.find(static_cast<flash_block_ID_type>(bid))
+									!= pbke->Ongoing_erase_operations.end()) {
+									unsafe_erasing++;
+									continue;
+								}
+								if (b.Has_ongoing_gc_wl) {
+									unsafe_gcwl++;
+									continue;
+								}
+								if (b.Ongoing_user_program_count > 0) {
+									unsafe_prog++;
+									continue;
+								}
+								eligible++;
+							}
+							cout << "    gc_victim_block_audit: eligible=" << eligible
+								<< " blocked_ongoing_program=" << unsafe_prog
+								<< " blocked_ongoing_gc_wl=" << unsafe_gcwl
+								<< " blocked_erasing=" << unsafe_erasing
+								<< " ongoing_erase_ops=" << pbke->Ongoing_erase_operations.size()
+								<< endl;
+						}
 					}
 					if (free_pool < gc_threshold) {
 						if (has_victim) {
@@ -669,6 +861,7 @@ static void PrintQuiescenceDiagnostics(StorageSubsystem* ss)
 		<< planes_below_threshold_with_victim << endl;
 	cout << "  planes below GC threshold with NO eligible victim right now: "
 		<< planes_below_threshold_no_victim << endl;
+	return host_backlog;
 }
 
 void print_help()

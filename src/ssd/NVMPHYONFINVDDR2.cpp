@@ -3,6 +3,7 @@
 #include "../sim/Engine.h"
 #include "NVMPHYONFINVDDR2.h"
 #include "Stats.h"
+#include "KvDieLog.h"
 
 namespace SSD_Components {
 	/*hack: using this style to emulate event/delegate*/
@@ -145,10 +146,8 @@ namespace SSD_Components {
 	
 	inline bool NVMPHYONFINVDDR2::IsDieAvailable(NVM::FlashMemory::FlashChip* chip, flash_die_ID_type dieID)
 	{
-		// Exactly the condition SendCommandToChip tests before it will accept a
-		// command that does not carry suspendRequired.  Kept as one expression so
-		// the two cannot drift apart.
-		return bookKeepingTable[chip->ChannelID][chip->ChipID].Die_book_keeping_records[dieID].Free;
+		DieBookKeepingEntry* dieBKE = &bookKeepingTable[chip->ChannelID][chip->ChipID].Die_book_keeping_records[dieID];
+		return dieBKE->Free && !dieBKE->Suspended;
 	}
 
 	inline bool NVMPHYONFINVDDR2::IsDieSuspendable(NVM::FlashMemory::FlashChip* chip, flash_die_ID_type dieID)
@@ -216,7 +215,32 @@ namespace SSD_Components {
 				"contract requires a non-empty transaction list; an empty one means the caller's "
 				"command state was lost or overwritten before it reached the PHY.")
 		}
+		for (NVMTransactionFlash* tr : transaction_list) {
+			if (tr == nullptr) {
+				continue;
+			}
+			if (tr->kvNandIssueNs == 0) {
+				tr->kvNandIssueNs = Simulator->Time();
+			}
+			/* Writes may already have completed at the host, leaving
+			 * userIORequest dangling. Reads stay live until NAND completion. */
+			if (tr->type == Transaction_Type::READ
+				&& tr->userIORequest != nullptr
+				&& static_cast<NVMTransactionFlashRD*>(tr)->RelatedWrite == nullptr
+				&& tr->userIORequest->kvNandIssueNs == 0) {
+				tr->userIORequest->kvNandIssueNs = Simulator->Time();
+			}
+		}
 		ONFIChannelBase* target_channel = channels[transaction_list.front()->address.ChannelID];
+		{
+			NVM::FlashMemory::FlashChip* log_chip = target_channel->Chips[transaction_list.front()->address.ChipID];
+			const int chip_status = static_cast<int>(GetChipStatus(log_chip));
+			ChipBookKeepingEntry* log_bke = &bookKeepingTable[transaction_list.front()->address.ChannelID][transaction_list.front()->address.ChipID];
+			const int die_free = log_bke->Die_book_keeping_records[transaction_list.front()->address.DieID].Free ? 1 : 0;
+			for (NVMTransactionFlash* tr : transaction_list) {
+				kvDieLog("issue", tr, chip_status, die_free);
+			}
+		}
 
 		/* M1.3.  SCA channels dispatch through their own path -- a genuinely
 		 * different resource-acquisition pattern (separate CA/DQ buses), not
@@ -255,6 +279,17 @@ namespace SSD_Components {
 				targetChip->Suspend(transaction_list.front()->address.DieID);
 				dieBKE->PrepareSuspend();
 				chipBKE->PrepareSuspend();
+				for (NVMTransactionFlash* tr : transaction_list) {
+					if (tr == nullptr) {
+						continue;
+					}
+					tr->kvSuspendNs += suspendTime;
+					if (tr->type == Transaction_Type::READ
+						&& tr->userIORequest != nullptr
+						&& static_cast<NVMTransactionFlashRD*>(tr)->RelatedWrite == nullptr) {
+						tr->userIORequest->kvSuspendNs += suspendTime;
+					}
+				}
 			} else {
 				// Not a suspension request at all: a command was issued to a die
 				// that is already executing one.  The old message here said "Read
@@ -490,6 +525,7 @@ namespace SSD_Components {
 				throw std::invalid_argument("NVMPHYONFINVDDR2: Unhandled event specified!");
 		}
 
+		resumeSuspendedProgramsIfIdle(targetChip, chipBKE);
 		target_channel->SetStatus(BusChannelStatus::BUSY, targetChip);
 	}
 
@@ -614,11 +650,7 @@ namespace SSD_Components {
 						chipBKE->Status = ChipStatus::WAIT_FOR_DATA_OUT;
 					}
 				}
-				if (chipBKE->Status == ChipStatus::IDLE) {
-					if (dieBKE->Suspended) {
-						sendResumeCommandToChip(targetChip, chipBKE);
-					}
-				}
+				resumeSuspendedProgramsIfIdle(targetChip, chipBKE);
 				targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
 				break;
 			default:
@@ -676,6 +708,10 @@ namespace SSD_Components {
 			return;
 		}
 
+		for (unsigned int c = 0; c < chipsPerChannel; c++) {
+			NVM::FlashMemory::FlashChip* chip = channels[channel_id]->Chips[c];
+			resumeSuspendedProgramsIfIdle(chip, &bookKeepingTable[channel_id][c]);
+		}
 		//If the execution reaches here, then the bus channel became idle
 		broadcastChannelIdleSignal(channel_id);
 	}
@@ -791,10 +827,7 @@ namespace SSD_Components {
 			chipBKE->No_of_active_dies--;
 			if (chipBKE->No_of_active_dies == 0 && chipBKE->WaitingReadTXCount == 0)
 				chipBKE->Status = ChipStatus::IDLE;
-			//Since the time required to send the resume command is very small, we ignore it
-			if (chipBKE->Status == ChipStatus::IDLE)
-				if (chipBKE->HasSuspend)
-					self->sendResumeCommandToChip(chip, chipBKE);
+			self->resumeSuspendedProgramsIfIdle(chip, chipBKE);
 			break;
 		}
 		case CMD_ERASE_BLOCK:
@@ -809,10 +842,7 @@ namespace SSD_Components {
 			chipBKE->No_of_active_dies--;
 			if (chipBKE->No_of_active_dies == 0 && chipBKE->WaitingReadTXCount == 0)
 				chipBKE->Status = ChipStatus::IDLE;
-			//Since the time required to send the resume command is very small, we ignore it
-			if (chipBKE->Status == ChipStatus::IDLE)
-				if (chipBKE->HasSuspend)
-					self->sendResumeCommandToChip(chip, chipBKE);
+			self->resumeSuspendedProgramsIfIdle(chip, chipBKE);
 			break;
 		default:
 			break;
@@ -876,6 +906,35 @@ namespace SSD_Components {
 		target_channel->SetStatus(BusChannelStatus::BUSY, chip);
 	}
 
+	bool NVMPHYONFINVDDR2::ChipHasNoActiveTransferWork(const ChipBookKeepingEntry* chipBKE) const
+	{
+		return chipBKE->No_of_active_dies == 0
+			&& chipBKE->WaitingReadTXCount == 0
+			&& chipBKE->OngoingDieCMDTransfers.empty();
+	}
+
+	void NVMPHYONFINVDDR2::resumeSuspendedProgramsIfIdle(NVM::FlashMemory::FlashChip* chip, ChipBookKeepingEntry* chipBKE)
+	{
+		/* Invariant: HasSuspend + no in-flight die work or bus transfer ⇒ resume now.
+		 * ChipStatus may still read WRITING/ERASING after a preempting read finishes. */
+		if (!chipBKE->HasSuspend) {
+			return;
+		}
+		if (!ChipHasNoActiveTransferWork(chipBKE)) {
+			return;
+		}
+		if (!chip->HasSuspendedDie()) {
+			chipBKE->HasSuspend = false;
+			return;
+		}
+		chipBKE->Status = ChipStatus::IDLE;
+		sendResumeCommandToChip(chip, chipBKE);
+		if (chipBKE->HasSuspend && ChipHasNoActiveTransferWork(chipBKE) && chip->HasSuspendedDie()) {
+			PRINT_ERROR("Channel " << chip->ChannelID << " chip " << chip->ChipID
+				<< ": suspend/resume invariant violated — suspended flash programs remain but resume was not scheduled.")
+		}
+	}
+
 	inline void NVMPHYONFINVDDR2::sendResumeCommandToChip(NVM::FlashMemory::FlashChip* chip, ChipBookKeepingEntry* chipBKE)
 	{
 		//DEBUG2("Chip " << chip->ChannelID << ", " << chip->ChipID << ": resume command " )
@@ -908,7 +967,15 @@ namespace SSD_Components {
 			}
 
 		}
+		chipBKE->HasSuspend = false;
+		for (unsigned int syncDie = 0; syncDie < die_no_per_chip; syncDie++) {
+			if (chipBKE->Die_book_keeping_records[syncDie].Suspended) {
+				chipBKE->HasSuspend = true;
+				break;
+			}
+		}
 	}
+
 }
 
 namespace SSD_Components {
@@ -997,6 +1064,17 @@ namespace SSD_Components {
 				targetChip->Suspend(transaction_list.front()->address.DieID);
 				dieBKE->PrepareSuspend();
 				chipBKE->PrepareSuspend();
+				for (NVMTransactionFlash* tr : transaction_list) {
+					if (tr == nullptr) {
+						continue;
+					}
+					tr->kvSuspendNs += suspendTime;
+					if (tr->type == Transaction_Type::READ
+						&& tr->userIORequest != nullptr
+						&& static_cast<NVMTransactionFlashRD*>(tr)->RelatedWrite == nullptr) {
+						tr->userIORequest->kvSuspendNs += suspendTime;
+					}
+				}
 			} else {
 				PRINT_ERROR("Channel " << transaction_list.front()->address.ChannelID
 					<< ", chip " << transaction_list.front()->address.ChipID
@@ -1210,6 +1288,7 @@ namespace SSD_Components {
 				throw std::invalid_argument("NVMPHYONFINVDDR2 (SCA): Unhandled event specified!");
 		}
 
+		resumeSuspendedProgramsIfIdle(targetChip, chipBKE);
 		target_channel->ScaArbiter->AcquireCABus(targetChip->ChipID, die_id);
 	}
 
@@ -1760,11 +1839,7 @@ namespace SSD_Components {
 								chipBKE->Status = ChipStatus::WAIT_FOR_DATA_OUT;
 							}
 						}
-						if (chipBKE->Status == ChipStatus::IDLE) {
-							if (dieBKE->Suspended) {
-								sendResumeCommandToChip(targetChip, chipBKE);
-							}
-						}
+						resumeSuspendedProgramsIfIdle(targetChip, chipBKE);
 						break;
 					}
 					default:
@@ -1908,6 +1983,10 @@ namespace SSD_Components {
 			}
 		}
 
+		for (unsigned int c = 0; c < chipsPerChannel; c++) {
+			NVM::FlashMemory::FlashChip* chip = channels[channel_id]->Chips[c];
+			resumeSuspendedProgramsIfIdle(chip, &bookKeepingTable[channel_id][c]);
+		}
 		if (targetChannel->ScaArbiter->GetCABusStatus() == SCACABusStatus::IDLE) {
 			broadcastChannelIdleSignal(channel_id);
 		}
@@ -2002,9 +2081,7 @@ namespace SSD_Components {
 			chipBKE->No_of_active_dies--;
 			if (chipBKE->No_of_active_dies == 0 && chipBKE->WaitingReadTXCount == 0)
 				chipBKE->Status = ChipStatus::IDLE;
-			if (chipBKE->Status == ChipStatus::IDLE)
-				if (chipBKE->HasSuspend)
-					self->sendResumeCommandToChip(chip, chipBKE);
+			self->resumeSuspendedProgramsIfIdle(chip, chipBKE);
 			break;
 		}
 		case CMD_ERASE_BLOCK:
@@ -2018,9 +2095,7 @@ namespace SSD_Components {
 			chipBKE->No_of_active_dies--;
 			if (chipBKE->No_of_active_dies == 0 && chipBKE->WaitingReadTXCount == 0)
 				chipBKE->Status = ChipStatus::IDLE;
-			if (chipBKE->Status == ChipStatus::IDLE)
-				if (chipBKE->HasSuspend)
-					self->sendResumeCommandToChip(chip, chipBKE);
+			self->resumeSuspendedProgramsIfIdle(chip, chipBKE);
 			break;
 		default:
 			break;

@@ -82,6 +82,7 @@
     <ClCompile Include="src\ssd\NVMPHYBase.cpp" />
     <ClCompile Include="src\ssd\NVMPHYONFI.cpp" />
     <ClCompile Include="src\ssd\NVMPHYONFINVDDR2.cpp" />
+    <ClCompile Include="src\ssd\NVMTransaction.cpp" />
     <ClCompile Include="src\ssd\NVMTransactionFlash.cpp" />
     <ClCompile Include="src\ssd\NVMTransactionFlashER.cpp" />
     <ClCompile Include="src\ssd\NVMTransactionFlashRD.cpp" />
@@ -92,6 +93,8 @@
     <ClCompile Include="src\ssd\SSDDevice.cpp" />
     <ClCompile Include="src\ssd\Stats.cpp" />
     <ClCompile Include="src\ssd\TSUBase.cpp" />
+    <ClCompile Include="src\ssd\BatchProgressTracker.cpp" />
+    <ClCompile Include="src\ssd\KvLayoutPreconditioning.cpp" />
     <ClCompile Include="src\ssd\TSUOutOfOrder.cpp" />
     <ClCompile Include="src\ssd\TSUPriorityOutOfOrder.cpp" />
     <ClCompile Include="src\ssd\UserRequest.cpp" />

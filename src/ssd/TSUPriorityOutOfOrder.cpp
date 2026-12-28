@@ -1,11 +1,64 @@
 #include "TSUPriorityOutOfOrder.h"
+#include "NVMTransactionFlashWR.h"
 #include "Host_Interface_Defs.h"
 #include "../nvm_chip/FlashMemory/FlashParameterSet.h"
 #include "DeviceParameterSet.h"
 #include "SSD_Defs.h"
+#include "KvDieLog.h"
 
 namespace SSD_Components
 {
+namespace {
+NVMTransactionFlash* firstDieServiceableRead(
+	Flash_Transaction_Queue* queue,
+	NVMPHYONFINVDDR2* phy,
+	NVM::FlashMemory::FlashChip* chip,
+	bool allowSuspend)
+{
+	if (queue == nullptr) {
+		return nullptr;
+	}
+	for (NVMTransactionFlash* tr : *queue) {
+		if (phy->IsDieAvailable(chip, tr->address.DieID)) {
+			return tr;
+		}
+		if (allowSuspend && phy->IsDieSuspendable(chip, tr->address.DieID)) {
+			return tr;
+		}
+	}
+	return nullptr;
+}
+
+NVMTransactionFlash* firstDieServiceableWrite(
+	Flash_Transaction_Queue* queue,
+	NVMPHYONFINVDDR2* phy,
+	NVM::FlashMemory::FlashChip* chip,
+	bool allowSuspend)
+{
+	if (queue == nullptr) {
+		return nullptr;
+	}
+	NVMTransactionFlash* suspendable = nullptr;
+	for (NVMTransactionFlash* tr : *queue) {
+		if (tr->type != Transaction_Type::WRITE) {
+			continue;
+		}
+		NVMTransactionFlashWR* wr = static_cast<NVMTransactionFlashWR*>(tr);
+		if (wr->RelatedRead != nullptr || wr->StagingTransferPending) {
+			continue;
+		}
+		if (phy->IsDieAvailable(chip, tr->address.DieID)) {
+			return tr;
+		}
+		if (allowSuspend && suspendable == nullptr
+			&& phy->IsDieSuspendable(chip, tr->address.DieID)) {
+			suspendable = tr;
+		}
+	}
+	return suspendable;
+}
+} // namespace
+
 
 TSUPriorityOutOfOrder::TSUPriorityOutOfOrder(const sim_object_id_type &id,
     FTL *ftl,
@@ -127,10 +180,26 @@ TSUPriorityOutOfOrder::~TSUPriorityOutOfOrder()
 
 void TSUPriorityOutOfOrder::StartSimulation()
 {
+	ConfigureKvSchedulingFromParameters();
 }
 
 void TSUPriorityOutOfOrder::ValidateSimulationConfig()
 {
+}
+
+unsigned int TSUPriorityOutOfOrder::GetChipQueueLoad(flash_channel_ID_type channel, flash_chip_ID_type chip) const
+{
+	unsigned int load = 0;
+	for (unsigned int p = 0; p < IOFlowPriorityClass::NUMBER_OF_PRIORITY_LEVELS; p++) {
+		load += static_cast<unsigned int>(UserReadTRQueue[channel][chip][p].size());
+		load += static_cast<unsigned int>(UserWriteTRQueue[channel][chip][p].size());
+	}
+	load += static_cast<unsigned int>(GCReadTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(GCWriteTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(GCEraseTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(MappingReadTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(MappingWriteTRQueue[channel][chip].size());
+	return load;
 }
 
 unsigned int TSUPriorityOutOfOrder::GetTotalUserQueueDepthInSectors() const
@@ -291,6 +360,7 @@ void TSUPriorityOutOfOrder::Schedule()
                     if (Max_Transactions_Per_Chip_Queue == 0 || q.size() < Max_Transactions_Per_Chip_Queue) {
                         q.push_back((*it));
                         pushed = true;
+                        kvDieLog("enqueue", *it, -1, -1);
                     }
                 }
                 break;
@@ -373,7 +443,7 @@ void TSUPriorityOutOfOrder::Schedule()
 
 Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextReadServiceQueue(NVM::FlashMemory::FlashChip *chip)
 {
-    if (UserReadTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT].size() > 0)
+    if (userReadQueueHasReadyTransaction(UserReadTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT]))
     {
         return &UserReadTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT];
     }
@@ -396,7 +466,7 @@ Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextReadServiceQueue(NVM::Fla
             }
         }
         if (IOFlowPriorityClass::GetSchedulingWeight(nextPriorityClassRead[chip->ChannelID][chip->ChipID]) >= currentWeightRead[chip->ChannelID][chip->ChipID]
-            && UserReadTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassRead[chip->ChannelID][chip->ChipID]].size() > 0)
+            && userReadQueueHasReadyTransaction(UserReadTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassRead[chip->ChannelID][chip->ChipID]]))
         {
             return &UserReadTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassRead[chip->ChannelID][chip->ChipID]];
         }
@@ -406,7 +476,7 @@ Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextReadServiceQueue(NVM::Fla
     // queue. Fall back to any available queue so outstanding I/O cannot deadlock.
     for (int priority = IOFlowPriorityClass::HIGH; priority <= IOFlowPriorityClass::LOW; priority++)
     {
-        if (!UserReadTRQueue[chip->ChannelID][chip->ChipID][priority].empty())
+        if (userReadQueueHasReadyTransaction(UserReadTRQueue[chip->ChannelID][chip->ChipID][priority]))
             return &UserReadTRQueue[chip->ChannelID][chip->ChipID][priority];
     }
 
@@ -491,28 +561,80 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
         {
             return false;
         }
-        if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < writeReasonableSuspensionTimeForRead)
         {
-            return false;
+            /* H2: an unserviceable queue-front die must not block a later
+             * ready read on a free or suspendable die. Applies to every ablation. */
+            NVMTransactionFlash* candidate = firstDieServiceableRead(
+                sourceQueue1, _NVMController, chip, true);
+            if (candidate == nullptr) {
+                candidate = firstDieServiceableRead(sourceQueue2, _NVMController, chip, true);
+            }
+            if (candidate == nullptr) {
+                return false;
+            }
+            const sim_time_type threshold = EffectiveReadSuspendThreshold(candidate, writeReasonableSuspensionTimeForRead);
+            if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < threshold)
+            {
+                return false;
+            }
+            if (!_NVMController->IsDieAvailable(chip, candidate->address.DieID)
+                && !_NVMController->IsDieSuspendable(chip, candidate->address.DieID)) {
+                return false;
+            }
+            if (batch_straggler_enabled_ && IsStragglerRead(candidate)) {
+                ChipDieKey key{chip->ChannelID, chip->ChipID, candidate->address.DieID};
+                if (active_command_suspend_count_[key] >= straggler_max_suspend_count_) {
+                    if (kv_device_stats_ != nullptr) {
+                        kv_device_stats_->KV_Straggler_Suspend_Capped++;
+                    }
+                    return false;
+                }
+                active_command_suspend_count_[key]++;
+                if (kv_device_stats_ != nullptr) {
+                    kv_device_stats_->KV_Straggler_Suspend_Issued++;
+                }
+            }
+            suspensionRequired = !_NVMController->IsDieAvailable(chip, candidate->address.DieID);
         }
-        if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
-        	return false;
-        }
-        suspensionRequired = true;
         break;
     case ChipStatus::ERASING:
         if (!eraseSuspensionEnabled || _NVMController->HasSuspendedCommand(chip))
         {
             return false;
         }
-        if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < eraseReasonableSuspensionTimeForRead)
         {
-            return false;
+            NVMTransactionFlash* candidate = firstDieServiceableRead(
+                sourceQueue1, _NVMController, chip, true);
+            if (candidate == nullptr) {
+                candidate = firstDieServiceableRead(sourceQueue2, _NVMController, chip, true);
+            }
+            if (candidate == nullptr) {
+                return false;
+            }
+            const sim_time_type threshold = EffectiveReadSuspendThreshold(candidate, eraseReasonableSuspensionTimeForRead);
+            if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < threshold)
+            {
+                return false;
+            }
+            if (!_NVMController->IsDieAvailable(chip, candidate->address.DieID)
+                && !_NVMController->IsDieSuspendable(chip, candidate->address.DieID)) {
+                return false;
+            }
+            if (batch_straggler_enabled_ && IsStragglerRead(candidate)) {
+                ChipDieKey key{chip->ChannelID, chip->ChipID, candidate->address.DieID};
+                if (active_command_suspend_count_[key] >= straggler_max_suspend_count_) {
+                    if (kv_device_stats_ != nullptr) {
+                        kv_device_stats_->KV_Straggler_Suspend_Capped++;
+                    }
+                    return false;
+                }
+                active_command_suspend_count_[key]++;
+                if (kv_device_stats_ != nullptr) {
+                    kv_device_stats_->KV_Straggler_Suspend_Issued++;
+                }
+            }
+            suspensionRequired = !_NVMController->IsDieAvailable(chip, candidate->address.DieID);
         }
-        if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
-        	return false;
-        }
-        suspensionRequired = true;
         break;
     default:
         return false;
@@ -523,7 +645,7 @@ bool TSUPriorityOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *
 
 Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextWriteServiceQueue(NVM::FlashMemory::FlashChip *chip)
 {
-    if (UserWriteTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT].size() > 0)
+    if (userWriteQueueHasReadyTransaction(UserWriteTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT]))
     {
         return &UserWriteTRQueue[chip->ChannelID][chip->ChipID][IOFlowPriorityClass::URGENT];
     }
@@ -546,7 +668,7 @@ Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextWriteServiceQueue(NVM::Fl
             }
         }
         if (IOFlowPriorityClass::GetSchedulingWeight(nextPriorityClassWrite[chip->ChannelID][chip->ChipID]) >= currentWeightWrite[chip->ChannelID][chip->ChipID]
-            && UserWriteTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassWrite[chip->ChannelID][chip->ChipID]].size() > 0)
+            && userWriteQueueHasReadyTransaction(UserWriteTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassWrite[chip->ChannelID][chip->ChipID]]))
         {
             return &UserWriteTRQueue[chip->ChannelID][chip->ChipID][nextPriorityClassWrite[chip->ChannelID][chip->ChipID]];
         }
@@ -554,7 +676,7 @@ Flash_Transaction_Queue *TSUPriorityOutOfOrder::getNextWriteServiceQueue(NVM::Fl
 
     for (int priority = IOFlowPriorityClass::HIGH; priority <= IOFlowPriorityClass::LOW; priority++)
     {
-        if (!UserWriteTRQueue[chip->ChannelID][chip->ChipID][priority].empty())
+        if (userWriteQueueHasReadyTransaction(UserWriteTRQueue[chip->ChannelID][chip->ChipID][priority]))
             return &UserWriteTRQueue[chip->ChannelID][chip->ChipID][priority];
     }
 
@@ -635,10 +757,22 @@ bool TSUPriorityOutOfOrder::serviceWriteTransaction(NVM::FlashMemory::FlashChip 
             return false;
         if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < eraseReasonableSuspensionTimeForWrite)
             return false;
-        if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
-        	return false;
+        {
+            NVMTransactionFlash* candidate = firstDieServiceableWrite(
+                sourceQueue1, _NVMController, chip, true);
+            if (candidate == nullptr) {
+                candidate = firstDieServiceableWrite(
+                    sourceQueue2, _NVMController, chip, true);
+            }
+            if (candidate == nullptr) {
+                return false;
+            }
+            if (!_NVMController->IsDieAvailable(chip, candidate->address.DieID)
+                && !_NVMController->IsDieSuspendable(chip, candidate->address.DieID)) {
+                return false;
+            }
+            suspensionRequired = !_NVMController->IsDieAvailable(chip, candidate->address.DieID);
         }
-        suspensionRequired = true;
         break;
     default:
         return false;

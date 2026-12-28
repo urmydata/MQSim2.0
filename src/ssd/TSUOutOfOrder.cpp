@@ -2,6 +2,7 @@
 #include "../nvm_chip/FlashMemory/FlashParameterSet.h"
 #include "DeviceParameterSet.h"
 #include "SSD_Defs.h"
+#include "NVMTransactionFlashWR.h"
 
 namespace SSD_Components
 {
@@ -95,10 +96,24 @@ TSUOutOfOrder::~TSUOutOfOrder()
 
 void TSUOutOfOrder::StartSimulation()
 {
+	ConfigureKvSchedulingFromParameters();
 }
 
 void TSUOutOfOrder::ValidateSimulationConfig()
 {
+}
+
+unsigned int TSUOutOfOrder::GetChipQueueLoad(flash_channel_ID_type channel, flash_chip_ID_type chip) const
+{
+	unsigned int load = 0;
+	load += static_cast<unsigned int>(UserReadTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(UserWriteTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(GCReadTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(GCWriteTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(GCEraseTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(MappingReadTRQueue[channel][chip].size());
+	load += static_cast<unsigned int>(MappingWriteTRQueue[channel][chip].size());
+	return load;
 }
 
 unsigned int TSUOutOfOrder::GetTotalUserQueueDepthInSectors() const
@@ -311,6 +326,57 @@ void TSUOutOfOrder::Schedule()
 	}
 }
 
+namespace {
+NVMTransactionFlash* firstDieServiceableRead(
+	Flash_Transaction_Queue* queue,
+	NVMPHYONFINVDDR2* phy,
+	NVM::FlashMemory::FlashChip* chip,
+	bool allowSuspend)
+{
+	if (queue == nullptr) {
+		return nullptr;
+	}
+	for (NVMTransactionFlash* tr : *queue) {
+		if (phy->IsDieAvailable(chip, tr->address.DieID)) {
+			return tr;
+		}
+		if (allowSuspend && phy->IsDieSuspendable(chip, tr->address.DieID)) {
+			return tr;
+		}
+	}
+	return nullptr;
+}
+
+NVMTransactionFlash* firstDieServiceableWrite(
+	Flash_Transaction_Queue* queue,
+	NVMPHYONFINVDDR2* phy,
+	NVM::FlashMemory::FlashChip* chip,
+	bool allowSuspend)
+{
+	if (queue == nullptr) {
+		return nullptr;
+	}
+	NVMTransactionFlash* suspendable = nullptr;
+	for (NVMTransactionFlash* tr : *queue) {
+		if (tr->type != Transaction_Type::WRITE) {
+			continue;
+		}
+		NVMTransactionFlashWR* wr = static_cast<NVMTransactionFlashWR*>(tr);
+		if (wr->RelatedRead != nullptr || wr->StagingTransferPending) {
+			continue;
+		}
+		if (phy->IsDieAvailable(chip, tr->address.DieID)) {
+			return tr;
+		}
+		if (allowSuspend && suspendable == nullptr
+			&& phy->IsDieSuspendable(chip, tr->address.DieID)) {
+			suspendable = tr;
+		}
+	}
+	return suspendable;
+}
+} // namespace
+
 bool TSUOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *chip)
 {
 	Flash_Transaction_Queue *sourceQueue1 = nullptr, *sourceQueue2 = nullptr;
@@ -392,28 +458,80 @@ bool TSUOutOfOrder::serviceReadTransaction(NVM::FlashMemory::FlashChip *chip)
 		{
 			return false;
 		}
-		if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < writeReasonableSuspensionTimeForRead)
 		{
-			return false;
+			/* H2: do not let an unserviceable queue-front die block a later
+			 * ready read on a free or suspendable die. Applies to every ablation. */
+			NVMTransactionFlash* candidate = firstDieServiceableRead(
+				sourceQueue1, _NVMController, chip, true);
+			if (candidate == nullptr) {
+				candidate = firstDieServiceableRead(sourceQueue2, _NVMController, chip, true);
+			}
+			if (candidate == nullptr) {
+				return false;
+			}
+			const sim_time_type threshold = EffectiveReadSuspendThreshold(candidate, writeReasonableSuspensionTimeForRead);
+			if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < threshold)
+			{
+				return false;
+			}
+			if (!_NVMController->IsDieAvailable(chip, candidate->address.DieID)
+				&& !_NVMController->IsDieSuspendable(chip, candidate->address.DieID)) {
+				return false;
+			}
+			if (batch_straggler_enabled_ && IsStragglerRead(candidate)) {
+				ChipDieKey key{chip->ChannelID, chip->ChipID, candidate->address.DieID};
+				if (active_command_suspend_count_[key] >= straggler_max_suspend_count_) {
+					if (kv_device_stats_ != nullptr) {
+						kv_device_stats_->KV_Straggler_Suspend_Capped++;
+					}
+					return false;
+				}
+				active_command_suspend_count_[key]++;
+				if (kv_device_stats_ != nullptr) {
+					kv_device_stats_->KV_Straggler_Suspend_Issued++;
+				}
+			}
+			suspensionRequired = !_NVMController->IsDieAvailable(chip, candidate->address.DieID);
 		}
-		if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
-			return false;
-		}
-		suspensionRequired = true;
 		break;
 	case ChipStatus::ERASING:
 		if (!eraseSuspensionEnabled || _NVMController->HasSuspendedCommand(chip))
 		{
 			return false;
 		}
-		if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < eraseReasonableSuspensionTimeForRead)
 		{
-			return false;
+			NVMTransactionFlash* candidate = firstDieServiceableRead(
+				sourceQueue1, _NVMController, chip, true);
+			if (candidate == nullptr) {
+				candidate = firstDieServiceableRead(sourceQueue2, _NVMController, chip, true);
+			}
+			if (candidate == nullptr) {
+				return false;
+			}
+			const sim_time_type threshold = EffectiveReadSuspendThreshold(candidate, eraseReasonableSuspensionTimeForRead);
+			if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < threshold)
+			{
+				return false;
+			}
+			if (!_NVMController->IsDieAvailable(chip, candidate->address.DieID)
+				&& !_NVMController->IsDieSuspendable(chip, candidate->address.DieID)) {
+				return false;
+			}
+			if (batch_straggler_enabled_ && IsStragglerRead(candidate)) {
+				ChipDieKey key{chip->ChannelID, chip->ChipID, candidate->address.DieID};
+				if (active_command_suspend_count_[key] >= straggler_max_suspend_count_) {
+					if (kv_device_stats_ != nullptr) {
+						kv_device_stats_->KV_Straggler_Suspend_Capped++;
+					}
+					return false;
+				}
+				active_command_suspend_count_[key]++;
+				if (kv_device_stats_ != nullptr) {
+					kv_device_stats_->KV_Straggler_Suspend_Issued++;
+				}
+			}
+			suspensionRequired = !_NVMController->IsDieAvailable(chip, candidate->address.DieID);
 		}
-		if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
-			return false;
-		}
-		suspensionRequired = true;
 		break;
 	default:
 		return false;
@@ -496,10 +614,22 @@ bool TSUOutOfOrder::serviceWriteTransaction(NVM::FlashMemory::FlashChip *chip)
 			return false;
 		if (_NVMController->ExpectedFinishTime(chip) - Simulator->Time() < eraseReasonableSuspensionTimeForWrite)
 			return false;
-		if (!_NVMController->IsDieSuspendable(chip, (*sourceQueue1->begin())->address.DieID)) {
-			return false;
+		{
+			NVMTransactionFlash* candidate = firstDieServiceableWrite(
+				sourceQueue1, _NVMController, chip, true);
+			if (candidate == nullptr) {
+				candidate = firstDieServiceableWrite(
+					sourceQueue2, _NVMController, chip, true);
+			}
+			if (candidate == nullptr) {
+				return false;
+			}
+			if (!_NVMController->IsDieAvailable(chip, candidate->address.DieID)
+				&& !_NVMController->IsDieSuspendable(chip, candidate->address.DieID)) {
+				return false;
+			}
+			suspensionRequired = !_NVMController->IsDieAvailable(chip, candidate->address.DieID);
 		}
-		suspensionRequired = true;
 		break;
 	default:
 		return false;

@@ -1,4 +1,9 @@
 #include "DataCacheManagerBase.h"
+#include "DeviceParameterSet.h"
+#include "../sim/Engine.h"
+#include "FTL.h"
+#include "TSUBase.h"
+#include "NVMTransactionFlash.h"
 #include "FTL.h"
 #include "AddressMappingUnitBase.h"
 #include "NVMTransactionFlashRD.h"
@@ -68,6 +73,40 @@ namespace SSD_Components
 		if (ism != nullptr) {
 			ism->UpdateTransactionStatistics(transaction);
 		}
+		auto* flash = dynamic_cast<NVMTransactionFlash*>(transaction);
+		if (flash != nullptr && DeviceParameterSet::Enable_Batch_Straggler_TSU) {
+			FTL* ftl = static_cast<FTL*>(nvm_firmware);
+			if (ftl != nullptr && ftl->TSU != nullptr) {
+				ftl->TSU->NotifyKvReadPageCompleted(flash);
+			}
+		}
+	}
+
+	void DataCacheManagerBase::NotifyKvUserRequestArrived(UserRequest* request)
+	{
+		if (!DeviceParameterSet::Enable_Batch_Straggler_TSU) {
+			return;
+		}
+		FTL* ftl = static_cast<FTL*>(nvm_firmware);
+		if (ftl != nullptr && ftl->TSU != nullptr) {
+			ftl->TSU->NotifyKvUserRequestArrived(request);
+		}
+	}
+
+	void DataCacheManagerBase::NotifyKvUserRequestCompleted(UserRequest* request)
+	{
+		if (!DeviceParameterSet::Enable_Batch_Straggler_TSU && !DeviceParameterSet::Enable_Bimodal_Placement) {
+			return;
+		}
+		FTL* ftl = static_cast<FTL*>(nvm_firmware);
+		if (ftl != nullptr) {
+			if (DeviceParameterSet::Enable_Bimodal_Placement && ftl->Address_Mapping_Unit != nullptr) {
+				ftl->Address_Mapping_Unit->OnKvUserRequestCompleted(request);
+			}
+			if (DeviceParameterSet::Enable_Batch_Straggler_TSU && ftl->TSU != nullptr) {
+				ftl->TSU->NotifyKvUserRequestCompleted(request);
+			}
+		}
 	}
 
 	void DataCacheManagerBase::handleUserRequestArrivedSignal(void* context, UserRequest* user_request)
@@ -88,6 +127,12 @@ namespace SSD_Components
 		 * A deallocate touches no flash: each LPA's mapping entry is cleared and its physical
 		 * page marked invalid, and the request retires immediately. GC then reclaims those pages
 		 * without copying them. */
+		if (user_request->kvFtlArriveNs == 0) {
+			user_request->kvFtlArriveNs = Simulator->Time();
+		}
+		if (DeviceParameterSet::Enable_Batch_Straggler_TSU) {
+			self->NotifyKvUserRequestArrived(user_request);
+		}
 		if (user_request->type == UserRequestType::TRIM) {
 			FTL* ftl = static_cast<FTL*>(self->nvm_firmware);
 			for (NVMTransaction* tr : user_request->transactionList) {

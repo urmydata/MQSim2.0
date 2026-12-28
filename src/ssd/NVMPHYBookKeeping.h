@@ -142,7 +142,7 @@ namespace SSD_Components
 			HasSuspend = true;
 			No_of_active_dies--;
 		}
-		void PrepareResume() { HasSuspend = false; No_of_active_dies++; }
+		void PrepareResume() { No_of_active_dies++; }
 	};
 }
 

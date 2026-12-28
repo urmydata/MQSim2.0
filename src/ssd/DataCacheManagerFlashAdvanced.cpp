@@ -503,7 +503,13 @@ namespace SSD_Components
 		*  An update read transaction is issued in Address Mapping Unit, but is consumed in data cache manager.*/
 		if (transaction->type == Transaction_Type::READ) {
 			if (((NVMTransactionFlashRD*)transaction)->RelatedWrite != nullptr) {
-				((NVMTransactionFlashRD*)transaction)->RelatedWrite->RelatedRead = nullptr;
+				NVMTransactionFlashWR* related_write =
+					((NVMTransactionFlashRD*)transaction)->RelatedWrite;
+				related_write->RelatedRead = nullptr;
+				/* Same lost-wakeup as the simple cache manager: the related
+				 * write can be queued on another channel, and nothing else
+				 * re-triggers TSU dispatch when this update read completes. */
+				static_cast<FTL*>(self->nvm_firmware)->TSU->RetryPendingTransactions();
 				return;
 			}
 

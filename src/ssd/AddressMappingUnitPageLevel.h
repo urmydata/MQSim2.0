@@ -12,12 +12,34 @@
 #include "SSD_Defs.h"
 #include "NVMTransactionFlashRD.h"
 #include "NVMTransactionFlashWR.h"
+#include "UserRequest.h"
+#include <unordered_map>
 
 namespace SSD_Components
 {
 #define MAKE_TABLE_INDEX(LPN,STREAM)
 
 	enum class CMTEntryStatus {FREE, WAITING, VALID};
+
+	struct SwaDieReservationKey
+	{
+		flash_channel_ID_type ChannelID{};
+		flash_chip_ID_type ChipID{};
+		flash_die_ID_type DieID{};
+		bool operator==(const SwaDieReservationKey& other) const
+		{
+			return ChannelID == other.ChannelID && ChipID == other.ChipID && DieID == other.DieID;
+		}
+	};
+	struct SwaDieReservationKeyHash
+	{
+		std::size_t operator()(const SwaDieReservationKey& key) const
+		{
+			return (static_cast<std::size_t>(key.ChannelID) << 20)
+				^ (static_cast<std::size_t>(key.ChipID) << 10)
+				^ static_cast<std::size_t>(key.DieID);
+		}
+	};
 
 	/* N-62.  What `requestMappingEntry` was able to do for the caller.  It used to
 	 * be a bool, which could not distinguish "your mapping fetch is in flight" from
@@ -224,6 +246,21 @@ namespace SSD_Components
 		bool SupportsPreconditioning() const override { return true; }
 		PPA_type VerifyPreconditionedState(stream_id_type stream_id, LPA_type expected_mapped_pages) override;
 		void AllocateAddressPreconditioning(const stream_id_type stream_id, std::map<LPA_type, page_status_type>& lpa_list, std::vector<double>& steady_state_distribution, const FDPPlacementIdentifierType& placement, int preconditioning_seed) override;
+		void AllocateKvSwSuperpagePreconditioning(const stream_id_type stream_id,
+			std::map<LPA_type, page_status_type>& lpa_list,
+			const FDPPlacementIdentifierType& placement);
+		void AllocateKvCsaPagesPreconditioning(const stream_id_type stream_id,
+			std::map<LPA_type, page_status_type>& lpa_list,
+			const FDPPlacementIdentifierType& placement);
+		/* Mark one mapped user page invalid on flash during KV preconditioning garbage seeding. */
+		bool InvalidateMappedUserPagePreconditioning(const stream_id_type stream_id, LPA_type lpa);
+		/* Host-style overwrite during preconditioning: invalidate the old PPA and program a new one. */
+		bool OverwriteUserPagePreconditioning(
+			const stream_id_type stream_id,
+			LPA_type lpa,
+			const FDPPlacementIdentifierType& placement);
+		void AnnotateLayoutFdpRuh(stream_id_type stream_id,
+			const std::unordered_map<LPA_type, uint16_t>& lpa_to_ruh);
 		int LoadCMTPreconditioning(stream_id_type stream_id, LPA_type lpa) override;
 
         unsigned int GetCmtUsage(stream_id_type stream_id) override;
@@ -250,6 +287,9 @@ namespace SSD_Components
 		bool HasOverfullPendingTransactions(const NVM::FlashMemory::PhysicalPageAddress& plane_address) const override;
 		std::pair<size_t, size_t> OverfullPendingTransactionCounts(const NVM::FlashMemory::PhysicalPageAddress& plane_address) const override;
 		size_t TotalBarrierAndCmtWaiterCount() const override;
+		void DumpBimodalStagingWaitGraph(std::ostream& out) const override;
+		io_request_id_type LookupSwaDieReservationOwner(const SwaDieReservationKey& key) const;
+		void OnKvUserRequestCompleted(UserRequest* request) override;
 		// This device's own partition of its flash among the flows.  Every
 		// quantity the mapping domains are sized with comes from here, so that
 		// building another device cannot change what this one believes about its
@@ -306,6 +346,30 @@ namespace SSD_Components
 		bool isLpaLockedForGc(stream_id_type stream_id, LPA_type lpa) override;
 		bool isMvpnLockedForGc(stream_id_type stream_id, MVPN_type mvpn) override;
 		bool fdpEnabled_;
+		unsigned int swa_global_die_rr_ = 0;
+		struct SwaRequestPlacement {
+			flash_channel_ID_type ChannelID{};
+			flash_chip_ID_type ChipID{};
+			flash_die_ID_type DieID{};
+			unsigned int pagesPlaced = 0;
+			unsigned int pagesTotal = 0;
+			SwaDieReservationKey dieKey{};
+			bool dieReserved = false;
+		};
+		std::unordered_map<io_request_id_type, SwaRequestPlacement> swa_request_placement_;
+		std::unordered_map<SwaDieReservationKey, io_request_id_type, SwaDieReservationKeyHash> swa_die_reserved_;
+		void clearSwaRequestState(io_request_id_type request_id);
+		void padSwaSuperpageTailIfNeeded(stream_id_type stream_id, const SwaRequestPlacement& place);
+		std::map<std::pair<stream_id_type, LPA_type>, sim_time_type> deferred_trim_lpas_;
+		void registerProactiveZeroCopyIfFullyInvalid(const NVM::FlashMemory::PhysicalPageAddress& page_address);
+		void tryApplyDeferredTrim(stream_id_type stream_id, LPA_type lpa);
+		bool isLargeKvWrite(const UserRequest* ur) const;
+		bool isLargeKvWrite(const NVMTransaction* transaction) const;
+		bool isLargeKvSizeClass(KvSizeClass size_class, unsigned int size_in_byte) const;
+		void applyKvSmallTierChipSelection(NVMTransactionFlashWR* transaction, const NVM::FlashMemory::PhysicalPageAddress& staticAddress);
+		void planKvLargeTierPlaneSelection(NVMTransactionFlashWR* transaction);
+		void commitKvLargeTierPagePlaced(NVMTransactionFlashWR* transaction);
+		void releaseSwaDieReservation(const SwaRequestPlacement& place, io_request_id_type request_id);
 	};
 
 }
