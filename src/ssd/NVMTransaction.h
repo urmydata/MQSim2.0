@@ -62,6 +62,7 @@ namespace SSD_Components
 		KvSizeClass kvSizeClass = KvSizeClass::OTHER;
 		unsigned int kvUserRequestSizeInByte = 0;
 		unsigned int kvPagesTotal = 0;
+		LPA_type kvStartLpa = 0;
 		sim_time_type kvBarrierParkNs = 0;
 		sim_time_type kvNandIssueNs = 0;
 		sim_time_type kvNandCompleteNs = 0;

@@ -585,10 +585,23 @@ void InputStreamManagerNVMe::segmentUserRequest(UserRequest *user_request)
 	}
 	if (!user_request->transactionList.empty()) {
 		const unsigned int page_total = static_cast<unsigned int>(user_request->transactionList.size());
+		LPA_type start_lpa = 0;
+		bool have_start = false;
+		for (NVMTransaction* tr : user_request->transactionList) {
+			auto* flash = dynamic_cast<NVMTransactionFlash*>(tr);
+			if (flash == nullptr) {
+				continue;
+			}
+			if (!have_start || flash->LPA < start_lpa) {
+				start_lpa = flash->LPA;
+				have_start = true;
+			}
+		}
 		for (NVMTransaction* tr : user_request->transactionList) {
 			tr->copyKvMetadataFromUserRequest(user_request);
 			if (user_request->type == UserRequestType::WRITE) {
 				tr->kvPagesTotal = page_total;
+				tr->kvStartLpa = start_lpa;
 			}
 		}
 	}

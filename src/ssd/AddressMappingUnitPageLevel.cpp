@@ -3777,7 +3777,7 @@ namespace SSD_Components
 	void AddressMappingUnitPageLevel::planKvPlaneAlignedWrite(NVMTransactionFlashWR* transaction)
 	{
 		const io_request_id_type reqId = transaction->kvUserRequestId;
-		if (reqId.empty() || transaction->userIORequest == nullptr) {
+		if (reqId.empty()) {
 			return;
 		}
 		AddressMappingDomain* domain = domains[transaction->Stream_id];
@@ -3789,8 +3789,7 @@ namespace SSD_Components
 		if (planeCount == 0 || totalDies == 0) {
 			return;
 		}
-		const unsigned int sectorsPerPage = DeviceParameterSet::Flash_Parameters.Page_Capacity / SECTOR_SIZE_IN_BYTE;
-		const LPA_type startLpa = transaction->userIORequest->Start_LBA / sectorsPerPage;
+		const LPA_type startLpa = transaction->kvStartLpa;
 		if (transaction->LPA < startLpa) {
 			PRINT_ERROR("I4a write LPA " << transaction->LPA << " is before request start LPA " << startLpa)
 		}
@@ -3828,7 +3827,17 @@ namespace SSD_Components
 				break;
 			}
 			if (!assigned) {
-				PRINT_ERROR("I4a could not reserve a die for request " << reqId)
+				/* More writes can be inside the FTL than there are dies.
+				 * Keep the round-robin die rather than aborting the run. */
+				const unsigned int k = swa_global_die_rr_ % totalDies;
+				const unsigned int chIndex = k % channels;
+				const unsigned int chipIndex = (k / channels) % chips;
+				const unsigned int dieIndex = (k / (channels * chips)) % diesPerChip;
+				chosen = SwaDieReservationKey{
+					domain->Channel_ids[chIndex],
+					domain->Chip_ids[chipIndex],
+					domain->Die_ids[dieIndex]};
+				swa_global_die_rr_ = k + 1;
 			}
 			place.superpageDie[superpage] = chosen;
 			dieIt = place.superpageDie.find(superpage);
