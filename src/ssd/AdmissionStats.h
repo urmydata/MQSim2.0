@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include "../sim/Engine.h"
 #include "../sim/Sim_Defs.h"
 
@@ -48,6 +49,14 @@ namespace AdmissionStats
 		uint64_t die_count = 0;
 		uint64_t chip_busy_ns_sum = 0;
 		uint64_t chip_count = 0;
+		struct UrgentChip
+		{
+			sim_time_type last_ns = 0;
+			uint64_t urgent_ns = 0;
+			bool urgent = false;
+			bool seen = false;
+		};
+		std::unordered_map<uint64_t, UrgentChip> urgent_chips;
 		bool registered = false;
 	};
 
@@ -113,6 +122,30 @@ namespace AdmissionStats
 			<< "chip_count=" << s.chip_count << "\n"
 			<< "mean_die_busy_pct=" << die_busy << "\n"
 			<< "mean_chip_busy_pct=" << chip_busy << "\n";
+		uint64_t urgent_ns_sum = 0;
+		uint64_t urgent_chip_n = 0;
+		double urgent_max = 0.0;
+		const sim_time_type now = Simulator == nullptr ? 0 : Simulator->Time();
+		for (auto& item : s.urgent_chips) {
+			State::UrgentChip& chip = item.second;
+			if (chip.seen && now >= chip.last_ns && chip.urgent) {
+				chip.urgent_ns += (now - chip.last_ns);
+			}
+			chip.last_ns = now;
+			urgent_ns_sum += chip.urgent_ns;
+			urgent_chip_n++;
+			if (sim_ns > 0.0) {
+				const double pct = 100.0 * (double)chip.urgent_ns / sim_ns;
+				if (pct > urgent_max) {
+					urgent_max = pct;
+				}
+			}
+		}
+		const double urgent_mean = (urgent_chip_n > 0 && sim_ns > 0.0)
+			? (100.0 * (double)urgent_ns_sum / ((double)urgent_chip_n * sim_ns)) : 0.0;
+		out << "urgent_gc_chip_count=" << urgent_chip_n << "\n"
+			<< "mean_urgent_gc_pct=" << urgent_mean << "\n"
+			<< "max_urgent_gc_pct=" << urgent_max << "\n";
 		if (sim_ns > 0.0) {
 			out << "fetch_cmds_per_s=" << ((double)s.fetches / (sim_ns / 1e9)) << "\n";
 		}
@@ -268,6 +301,28 @@ namespace AdmissionStats
 		State& s = Get();
 		s.die_busy_ns_sum += busy_ns_sum;
 		s.die_count += dies;
+	}
+
+	inline void NoteUrgentGc(unsigned channel, unsigned chip, bool urgent)
+	{
+		if (OutputPath() == nullptr || Simulator == nullptr) {
+			return;
+		}
+		EnsureRegistered();
+		State& s = Get();
+		const uint64_t key = (static_cast<uint64_t>(channel) << 32) | chip;
+		State::UrgentChip& slot = s.urgent_chips[key];
+		const sim_time_type now = Simulator->Time();
+		if (!slot.seen) {
+			slot.seen = true;
+			slot.last_ns = 0;
+			slot.urgent = urgent;
+		}
+		if (now >= slot.last_ns && slot.urgent) {
+			slot.urgent_ns += (now - slot.last_ns);
+		}
+		slot.last_ns = now;
+		slot.urgent = urgent;
 	}
 
 	inline void NoteChipBusyTotal(sim_time_type busy_ns)
