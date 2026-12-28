@@ -25,18 +25,17 @@ from analyze_phase1 import (  # noqa: E402
     parse_chip_busy_pct,
 )
 
-# B0 mapping after the admission-cap fix, with write staging at the
-# 32-bit maximum (4294967295). Chip busy is mean_chip_busy_pct.
-#   NE 0.62 / EC 2.0  -> ~10.5% / ~10.3%
-#   NE 2.5  / EC 8.0  -> ~40.1% / ~40.3%
-#   NE 5.0  / EC 16.0 -> ~68.5% / ~69.0%
-# 1 GiB staging still capped NE above ~40% chip busy; 3 GiB capped NE
-# at time_scale 5.0 (host_admit p99 600 ms). The 32-bit maximum held
-# the NE 5.0 peak of 3683398144 bytes with cache_reject=0.
+# Write staging stays 1 GiB for every ablation and load point.
+# Chip busy is mean_chip_busy_pct; die busy is mean_die_busy_pct.
+# B0 mapping with 1 GiB staging:
+#   NE 0.62 / EC 2.0  -> chip ~10.5% / ~10.3%
+#   NE 2.5  / EC 8.0  -> chip ~40.1% / ~40.3%
+# NE cannot reach ~70% chip busy on 1 GiB without staging rejects.
+# The second matrix point is the max sustainable load, filled in after
+# that measurement. 5.0/16.0 is not a forced 70% point.
 SWEEP_POINTS = [
     ("busy_10", 0.62, 2.0),
     ("busy_40", 2.5, 8.0),
-    ("busy_70", 5.0, 16.0),
 ]
 
 CONFIGS = ("ne_B0", "ne_full", "ec_B0", "ec_full")
